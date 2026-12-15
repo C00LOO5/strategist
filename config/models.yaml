@@ -1,0 +1,369 @@
+# Reference profiles only. Confirm coverage for your account and enable each
+# selected model locally. T3 discovery alone does not establish billing eligibility.
+# Suitability and efficiency are provisional local preferences.
+policy:
+  unattended_wait_seconds: 28800
+  interactive_wait_seconds: 900
+  quality_at: 50
+  efficient_at: 25
+  reserve_at: 10
+  max_quota_age_seconds: 300
+  max_catalog_age_seconds: 300
+
+models:
+  - provider: codex
+    provider_instance_id: codex
+    model: gpt-6.3-astra
+    quota_pool: codex
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning, review]
+    preferred_tasks: [design, review]
+    efficiency: premium
+    max_complexity: complex
+    max_risk: high
+    context_tokens: 272000
+    allowed_options:
+      reasoningEffort: [low, medium, high, xhigh, max, ultra, persistent]
+      serviceTier: [default]
+    default_options:
+      - {id: reasoningEffort, value: medium}
+      - {id: serviceTier, value: default}
+
+  - provider: codex
+    provider_instance_id: codex
+    model: gpt-6.2-astra
+    quota_pool: codex
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning, review]
+    preferred_tasks: [design]
+    efficiency: premium
+    max_complexity: complex
+    max_risk: high
+    context_tokens: 272000
+    allowed_options:
+      reasoningEffort: [low, medium, high, xhigh, max, ultra]
+      serviceTier: [default]
+    default_options:
+      - {id: reasoningEffort, value: medium}
+      - {id: serviceTier, value: default}
+
+  - provider: codex
+    provider_instance_id: codex
+    model: gpt-6.2-sol
+    quota_pool: codex
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning, review]
+    preferred_tasks: [coding, review]
+    efficiency: balanced
+    max_complexity: complex
+    max_risk: high
+    context_tokens: 500000
+    allowed_options:
+      reasoningEffort: [low, medium, high, xhigh, max, ultra]
+      serviceTier: [default]
+    default_options:
+      - {id: reasoningEffort, value: medium}
+      - {id: serviceTier, value: default}
+
+  - provider: codex
+    provider_instance_id: codex
+    model: gpt-6.1-terra
+    quota_pool: codex
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning]
+    preferred_tasks: [documentation]
+    efficiency: efficient
+    max_complexity: moderate
+    max_risk: medium
+    allowed_options:
+      reasoningEffort: [low, medium, high, xhigh, max, ultra]
+      serviceTier: [default]
+    default_options:
+      - {id: reasoningEffort, value: low}
+      - {id: serviceTier, value: default}
+
+  - provider: codex
+    provider_instance_id: codex
+    model: gpt-6.1-sol
+    quota_pool: codex
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning, review]
+    preferred_tasks: [coding]
+    efficiency: balanced
+    max_complexity: complex
+    max_risk: medium
+    context_tokens: 500000
+    allowed_options:
+      reasoningEffort: [low, medium, high, xhigh, max, ultra]
+      serviceTier: [default]
+    default_options:
+      - {id: reasoningEffort, value: medium}
+      - {id: serviceTier, value: default}
+
+  - provider: codex
+    provider_instance_id: codex
+    model: gpt-6-astra
+    quota_pool: codex
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning, review]
+    preferred_tasks: [design]
+    efficiency: premium
+    max_complexity: complex
+    max_risk: high
+    allowed_options:
+      reasoningEffort: [low, medium, high, xhigh, max, ultra]
+      serviceTier: [default]
+    default_options:
+      - {id: reasoningEffort, value: medium}
+      - {id: serviceTier, value: default}
+
+  - provider: codex
+    provider_instance_id: codex
+    model: gpt-6-luna
+    quota_pool: codex
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning]
+    preferred_tasks: [coding, documentation]
+    efficiency: efficient
+    max_complexity: moderate
+    max_risk: low
+    allowed_options:
+      reasoningEffort: [low, medium, high, xhigh, max]
+      serviceTier: [default]
+    default_options:
+      - {id: reasoningEffort, value: low}
+      - {id: serviceTier, value: default}
+
+  - provider: antigravity
+    provider_instance_id: antigravity
+    model: gemini-4-hydrogen
+    quota_pool: gemini-models
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning]
+    preferred_tasks: [coding, documentation]
+    efficiency: efficient
+    max_complexity: moderate
+    max_risk: medium
+    allowed_options:
+      thought_level: [low, medium, high, xhigh]
+    default_options:
+      - {id: thought_level, value: medium}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/deepseek-v4-pro
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and Global region permission for this account.
+    capabilities: [code, reasoning]
+    preferred_tasks: [coding]
+    efficiency: balanced
+    max_complexity: complex
+    max_risk: medium
+    allowed_options:
+      variant: ['t3:default', high, max]
+    default_options:
+      - {id: variant, value: 't3:default'}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/deepseek-v4.1-flash
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and Global region permission for this account.
+    capabilities: [code, reasoning]
+    preferred_tasks: [coding]
+    efficiency: efficient
+    max_complexity: moderate
+    max_risk: low
+    allowed_options:
+      variant: ['t3:default', low, high, max]
+    default_options:
+      - {id: variant, value: low}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/glm-5.3
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning]
+    preferred_tasks: [coding]
+    efficiency: balanced
+    max_complexity: complex
+    max_risk: medium
+    allowed_options:
+      variant: ['t3:default', low, high, max]
+    default_options:
+      - {id: variant, value: low}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/glm-5.4
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning, review]
+    preferred_tasks: [coding, design]
+    efficiency: premium
+    max_complexity: complex
+    max_risk: medium
+    allowed_options:
+      variant: ['t3:default', low, high, max]
+    default_options:
+      - {id: variant, value: high}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/kimi-k3.1-pro
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning, review]
+    preferred_tasks: [coding, review]
+    efficiency: balanced
+    max_complexity: complex
+    max_risk: medium
+    allowed_options:
+      variant: ['t3:default', low, high, max]
+    default_options:
+      - {id: variant, value: low}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/claude-haiku-5-5
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning]
+    preferred_tasks: [documentation]
+    efficiency: efficient
+    max_complexity: moderate
+    max_risk: low
+    allowed_options:
+      variant: ['t3:default', none, low, medium, high, xhigh, max]
+    default_options:
+      - {id: variant, value: low}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/gemini-4-argon
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning, review]
+    preferred_tasks: [design]
+    efficiency: premium
+    max_complexity: complex
+    max_risk: medium
+    allowed_options:
+      variant: ['t3:default', low, medium, high]
+    default_options:
+      - {id: variant, value: medium}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/mimo-v2.6-flash
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code]
+    preferred_tasks: [coding, documentation]
+    efficiency: efficient
+    max_complexity: moderate
+    max_risk: low
+    allowed_options:
+      agent: [build, plan]
+    default_options:
+      - {id: agent, value: build}
+
+  - provider: opencode_go
+    provider_instance_id: opencode
+    model: opencode-go/minimax-m4
+    quota_pool: opencode-go
+    enabled: false
+    model_evidence: t3_catalog
+    billing: unverified
+    billing_verified: false
+    billing_note: Verify subscription coverage and spending controls for this account.
+    capabilities: [code, reasoning]
+    preferred_tasks: [coding]
+    efficiency: balanced
+    max_complexity: complex
+    max_risk: medium
+    allowed_options:
+      variant: ['t3:default', low, medium, high, xhigh, max]
+    default_options:
+      - {id: variant, value: low}
+
+  - provider: opencode_free
+    provider_instance_id: opencode
+    model: opencode/deepseek-v4.1-flash-free
+    enabled: false
+    model_evidence: t3_catalog
+    billing: free
+    billing_verified: false
+    billing_note: Listed as free for a limited time. The quota utility has no independent Free allowance.
+    capabilities: [code]
+    preferred_tasks: [coding]
+    efficiency: efficient
+    max_complexity: moderate
+    max_risk: low
+    allowed_options:
+      variant: ['t3:default', low, high, max]

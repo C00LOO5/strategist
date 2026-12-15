@@ -1,0 +1,35 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+.env
+.env.*
+!.env.example
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.uv-cache/
+
+# Local runtime data
+/state/
+/logs/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+
+# Local exports, registry overrides and encrypted T3 grants
+/reports/
+/report.md
+/report.json
+/config/models.local.yaml
+/config/models.local.yml
+*.dpapi
