@@ -21,7 +21,17 @@ class _ConfigModel(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
 
+Difficulty = Annotated[int, Field(ge=0, le=5)]
+
+
+def parse_difficulty(value: str) -> int:
+    if value not in ("0", "1", "2", "3", "4", "5"):
+        raise ValueError("Difficulty must be a single digit from 0 to 5.")
+    return int(value)
+
+
 class RoutingPolicy(_ConfigModel):
+    default_difficulty: Difficulty = 2
     unattended_wait_seconds: int = Field(default=28800, ge=0, le=86400)
     interactive_wait_seconds: int = Field(default=900, ge=0, le=86400)
     quality_at: Annotated[float, Field(gt=0, le=100)] = 50
@@ -39,6 +49,19 @@ class RoutingPolicy(_ConfigModel):
         return self
 
 
+JobKind = Literal["planner", "worker", "correction", "reviewer"]
+EFFORT_OPTIONS = {
+    "codex": "reasoningEffort",
+    "antigravity": "thought_level",
+    "opencode_go": "variant",
+}
+
+
+class RolePreference(_ConfigModel):
+    priority: int = Field(default=0, ge=0, le=100)
+    effort: Argument | None = None
+
+
 class ModelEntry(_ConfigModel):
     provider: RoutingProvider
     provider_instance_id: Argument
@@ -51,6 +74,9 @@ class ModelEntry(_ConfigModel):
     billing_note: str = ""
     capabilities: list[Argument] = Field(default_factory=list)
     preferred_tasks: list[Argument] = Field(default_factory=list)
+    roles: dict[Literal["planner", "reviewer"], RolePreference] = Field(
+        default_factory=dict
+    )
     efficiency: Literal["efficient", "balanced", "premium"] = "balanced"
     max_complexity: TaskComplexity = "moderate"
     max_risk: TaskRisk = "low"
@@ -91,6 +117,14 @@ class ModelEntry(_ConfigModel):
                 "Only subscription or free access can be verified for execution."
             )
 
+        for preference in self.roles.values():
+            if preference.effort is not None:
+                key = EFFORT_OPTIONS.get(self.provider)
+                if not key or preference.effort not in self.allowed_options.get(
+                    key, []
+                ):
+                    raise ValueError("Role effort must be supported by this profile.")
+
         for option_id, choices in self.allowed_options.items():
             if not choices or len(set(choices)) != len(choices):
                 raise ValueError(
@@ -130,8 +164,64 @@ class ModelRegistry(_ConfigModel):
         return self
 
 
+class ModelIdentity(_ConfigModel):
+    provider: RoutingProvider
+    instance: Argument
+    model: Argument
+
+    def matches(self, entry: ModelEntry) -> bool:
+        return (self.provider, self.instance, self.model) == (
+            entry.provider,
+            entry.provider_instance_id,
+            entry.model,
+        )
+
+
+class PresetCandidate(ModelIdentity):
+    effort: Argument
+
+    @model_validator(mode="after")
+    def effort_provider(self) -> Self:
+        if self.provider not in EFFORT_OPTIONS:
+            raise ValueError("Preset effort needs a provider with an effort option.")
+        return self
+
+
+class DifficultyPreset(_ConfigModel):
+    level: Difficulty
+    name: Argument
+    description: Argument
+    review: Literal["on_request", "complex"]
+    planner: list[PresetCandidate] = Field(min_length=1)
+    reviewer: list[PresetCandidate] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_choices(self) -> Self:
+        for choices in (self.planner, self.reviewer):
+            if len({(c.instance, c.model) for c in choices}) != len(choices):
+                raise ValueError("Duplicate preset candidate in a role.")
+        return self
+
+    def choices(self, role: JobKind) -> list[PresetCandidate]:
+        if role == "planner":
+            return self.planner
+        return self.reviewer if role == "reviewer" else []
+
+
 class RoutingConfig(ModelRegistry):
     policy: RoutingPolicy = Field(default_factory=RoutingPolicy)
+    presets: list[DifficultyPreset] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def complete_presets(self) -> Self:
+        if self.presets and sorted(p.level for p in self.presets) != list(range(6)):
+            raise ValueError(
+                "Configure exactly one preset per difficulty level 0 to 5."
+            )
+        return self
+
+    def preset(self, level: int) -> DifficultyPreset | None:
+        return next((p for p in self.presets if p.level == level), None)
 
     @classmethod
     def load(cls, path: Path = CONFIG_DIR / "models.yaml") -> Self:
@@ -166,11 +256,7 @@ class Overrides(_ConfigModel):
             ):
                 continue
             if worker and self.effort:
-                key = {
-                    "codex": "reasoningEffort",
-                    "antigravity": "thought_level",
-                    "opencode_go": "variant",
-                }.get(entry.provider)
+                key = EFFORT_OPTIONS.get(entry.provider)
                 if not key or self.effort not in entry.allowed_options.get(key, []):
                     continue
                 if any(

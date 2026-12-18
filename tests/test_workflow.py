@@ -9,13 +9,15 @@ from pydantic import ValidationError
 from strategist import cli, discovery, management, output
 from strategist.adapters.t3 import T3Adapter
 from strategist.adapters.t3_catalog import T3Catalog
-from strategist.graph import workflow
+from strategist.graph import planning, workflow
 from strategist.graph.models import (
     Assessment,
+    DispatchRecord,
     ExecutionPlan,
     Limits,
     LocalCheck,
     WorkflowRequest,
+    WorkflowState,
     WorkItem,
 )
 from strategist.graph.runner import WorkflowRunner, cancel_run, list_runs, run_status
@@ -166,7 +168,7 @@ def snapshot(codex=80, antigravity=80):
     )
 
 
-def catalog():
+def catalog(*profiles):
     return T3Catalog.model_validate(
         {
             "captured_at": datetime.now(UTC),
@@ -176,9 +178,17 @@ def catalog():
                     "driverKind": model.provider,
                     "canRunChildTask": True,
                     "constraints": [],
-                    "models": [{"id": model.model}],
+                    "models": [
+                        {
+                            "id": model.model,
+                            "options": [
+                                {"id": key, "values": values}
+                                for key, values in model.allowed_options.items()
+                            ],
+                        }
+                    ],
                 }
-                for model in (WORKER, ALTERNATIVE)
+                for model in profiles or (WORKER, ALTERNATIVE)
             ],
         }
     )
@@ -499,6 +509,251 @@ def make_plan(review=False, *, count=2):
     )
 
 
+@pytest.mark.parametrize("mode", ["auto", "delegated"])
+def test_planner_keeps_caller_floors_and_bootstraps_without_inference(mode):
+    given = TaskSpec(
+        category="coding",
+        complexity="complex",
+        risk="high",
+        essential=True,
+        context_tokens=64000,
+        preferred_model=WORKER.model,
+    )
+    state = WorkflowState(
+        run_id="offline", request=delegated(mode=mode, spec=given), dry_run=True
+    )
+    job = planning.planner_job(state)
+    assert job.spec == TaskSpec(
+        category="planning",
+        complexity="complex",
+        risk="high",
+        essential=True,
+        context_tokens=64000,
+        required_capabilities=["reasoning"],
+        independent_review=True,
+    )
+    assert job.approval_reason
+    state.request.spec = None
+    assert planning.planner_job(state).spec == TaskSpec(
+        category="planning",
+        complexity="moderate",
+        risk="low",
+        required_capabilities=["reasoning"],
+    )
+
+
+@pytest.mark.parametrize("source", ["caller", "overall", "worker"])
+def test_whole_plan_floors_and_mandatory_review(source):
+    given = TaskSpec(
+        category="coding",
+        essential=True,
+        context_tokens=10000,
+        required_capabilities=["code"],
+    )
+    plan = make_plan()
+    plan.assessment = plan.assessment.model_copy(
+        update={"required_capabilities": ["reasoning"]}
+    )
+    plan.workers[0].assessment = plan.workers[0].assessment.model_copy(
+        update={"required_capabilities": ["analysis"]}
+    )
+    highest = {
+        "caller": given,
+        "overall": plan.assessment,
+        "worker": plan.workers[0].assessment,
+    }[source]
+    highest.complexity = "complex"
+    highest.risk = "high"
+    state = WorkflowState(
+        run_id="offline", request=delegated(spec=given), dry_run=True, plan=plan
+    )
+    assert planning.review_requested(state)
+    for job in (planning.correction_job(state), planning.reviewer_job(state)):
+        assert job.spec.complexity == "complex" and job.spec.risk == "high"
+        assert job.spec.essential and job.spec.context_tokens == 10000
+        expected = {"analysis", "code", "reasoning"}
+        if job.kind == "reviewer":
+            expected.add("review")
+        assert set(job.spec.required_capabilities) == expected
+    if source == "worker":
+        other = planning.worker_job(state, plan.workers[1])
+        assert other.spec.complexity == "moderate" and other.spec.risk == "low"
+
+
+def test_high_risk_never_starts_with_zero_review_budget(setup):
+    runner, fake, _ = setup
+    request = direct(
+        spec=TaskSpec(category="coding", risk="high"), limits=Limits(reviews=0)
+    )
+    result = runner.start(request, dry_run=False)
+    assert result.status == "failed" and "review capacity" in result.reason
+    assert not fake.started and not result.dispatches
+
+
+def test_high_risk_requires_qualified_reviewer_even_without_review_flags(setup):
+    runner, fake, _ = setup
+    config = runner.services.registry()
+    config.models[1] = ALTERNATIVE.model_copy(update={"max_risk": "medium"})
+    request = direct(spec=TaskSpec(category="coding", risk="high"))
+    preview = runner.start(request)
+    assert (
+        preview.status == "paused"
+        and "qualified independent reviewer" in preview.reason
+    )
+    assert runner.resume(preview.run_id).status == "paused"
+    paused = runner.start(request, dry_run=False)
+    assert paused.approval_id == "worker:direct" and not fake.started
+    held = runner.resume(paused.run_id, live=True, approve=paused.approval_id)
+    assert held.status == "paused" and "qualified independent reviewer" in held.reason
+    assert held.routes["reviewer"].rejected[0].admission.code == "risk"
+    config.models[1] = ALTERNATIVE
+    fake.output.side_effect = [{"passed": True, "summary": "Reviewed", "findings": []}]
+    done = runner.resume(held.run_id, live=True)
+    assert done.status == "completed" and done.reviews[0].passed
+    assert fake.keys == ["worker:direct", "reviewer"]
+    assert fake.started[-1].selection.model == ALTERNATIVE.model
+
+
+def test_review_excludes_both_worker_and_different_correction_identity(setup):
+    runner, fake, quota = setup
+    quota.side_effect = lambda: snapshot(codex=0 if len(fake.started) == 1 else 80)
+    fake.output.side_effect = [
+        evidence("Task is complete", passed=False),
+        evidence("Task is complete"),
+    ]
+    result = runner.start(
+        direct(spec=TaskSpec(category="coding", independent_review=True)), dry_run=False
+    )
+    assert [r.selection.model for r in fake.started] == [
+        WORKER.model,
+        ALTERNATIVE.model,
+    ]
+    assert (
+        result.status == "paused" and "qualified independent reviewer" in result.reason
+    )
+    assert not result.routes["reviewer"].selected and not result.reviews
+
+
+def test_role_cli_graph_and_admission_match_with_worker_override(
+    setup, monkeypatch, capsys
+):
+    runner, fake, _ = setup
+    config = runner.services.registry()
+    entries = []
+    for profile, key in [(WORKER, "reasoningEffort"), (ALTERNATIVE, "thought_level")]:
+        data = profile.model_dump()
+        data.update(
+            allowed_options={key: ["low", "medium", "high"]},
+            default_options=[{"id": key, "value": "medium"}],
+        )
+        if profile == ALTERNATIVE:
+            data["roles"] = {
+                "planner": {"priority": 98, "effort": "high"},
+                "reviewer": {"priority": 95, "effort": "medium"},
+            }
+        entries.append(ModelEntry.model_validate(data))
+    config.models = entries
+    current = catalog(*entries)
+    runner = WorkflowRunner(
+        replace(runner.services, catalog=lambda: current), runner.database
+    )
+    monkeypatch.setattr(cli.RoutingConfig, "load", runner.services.registry)
+    monkeypatch.setattr(cli, "load_catalog", lambda _: current)
+    task = runner.database.parent / "spec.json"
+    task.write_text(direct().spec.model_dump_json(), encoding="utf-8")
+    quota = runner.database.parent / "quota.json"
+    quota.write_text(snapshot().model_dump_json(by_alias=True), encoding="utf-8")
+    command = ["route", "--task", str(task), "--quota-json", str(quota)]
+    flags = ["--model", WORKER.model, "--effort", "low"]
+    overrides = management.overrides(
+        cli._parser().parse_args(["run", "task", *flags]), config, direct().spec
+    )
+    fake.output.side_effect = [
+        make_plan(review=True).model_dump(),
+        evidence("Section 1 works", passed=False),
+        evidence("Section 2 works"),
+        evidence("Section 1 works", "Section 2 works"),
+        {"passed": True, "summary": "Reviewed", "findings": []},
+    ]
+    state = runner.start(
+        delegated(spec=direct().spec), overrides=overrides, dry_run=False
+    )
+    assert state.status == "completed"
+    assert fake.keys == [
+        "planner",
+        "worker:item-1",
+        "worker:item-2",
+        "correction:1",
+        "reviewer",
+    ]
+    for key, dispatched, effort in zip(
+        fake.keys, fake.started, ["high", "low", "low", "low", "medium"], strict=True
+    ):
+        role = key.split(":")[0]
+        worker = role in ("worker", "correction")
+        args = [*command, "--role", role]
+        assert cli.main(args + (flags if worker else [])) == 0
+        choice = json.loads(capsys.readouterr().out)["selected"]["selection"]
+        assert choice == dispatched.selection.model_dump(mode="json")
+        assert choice["model"] == (WORKER if worker else ALTERNATIVE).model
+        assert choice["options"][0]["value"] == effort
+        check = state.admissions[key][0]
+        assert check.admission.allowed and check.selection == dispatched.selection
+        if not worker:
+            assert cli.main([*args, *flags]) == 2
+            assert "only to workers" in capsys.readouterr().err
+    assert all(m.default_options[0].value == "medium" for m in entries)
+
+
+def test_legacy_job_is_requalified_only_before_reservation(setup):
+    runner, fake, _ = setup
+    spec = TaskSpec(category="design", complexity="complex", risk="high")
+    state = WorkflowState.model_validate(
+        {
+            "run_id": "legacy",
+            "request": delegated(spec=spec).model_dump(),
+            "dry_run": False,
+            "phase": "dispatch",
+            "job": {
+                "key": "planner",
+                "kind": "planner",
+                "spec": {
+                    "category": "planning",
+                    "required_capabilities": ["reasoning"],
+                },
+            },
+        }
+    )
+    journal = Mock()
+    journal.records.return_value = {}
+    nodes = workflow._Nodes(runner.database.parent, runner.services, journal)
+    nodes.dispatch(state)
+    assert state.phase == "route"
+    original = state.job
+    nodes.route(state)
+    assert state.job.spec.risk == "high" and state.approval_id == "planner"
+    state.job = original
+    state.phase = "dispatch"
+    state.status = "running"
+    journal.records.return_value = {
+        "planner": DispatchRecord.model_validate(
+            {
+                "title": "old planner",
+                "selection": {
+                    "provider_instance_id": WORKER.provider_instance_id,
+                    "model": WORKER.model,
+                },
+                "result": {"state": "completed", "output": make_plan().model_dump()},
+            }
+        )
+    }
+    nodes.dispatch(state)
+    assert state.phase == "collect" and state.dispatches["planner"].runtime_mode is None
+    nodes.collect(state)
+    assert state.plan and state.phase == "route" and not fake.started
+    journal.reserve.assert_not_called()
+
+
 def test_direct_execution_has_one_routed_agent_and_verification(setup):
     runner, fake, _ = setup
     result = runner.start(direct(), dry_run=False)
@@ -595,7 +850,7 @@ def test_invalid_planner_output_never_reaches_a_worker(setup, invalid):
 
 @pytest.fixture
 def acceptance_plan():
-    # Routing fields from 3c899a3c693143f3a18910f5f9c6a717. Project prose abbreviated.
+    # Representative unsupported routing labels with abbreviated project prose.
     assessment = {
         "category": "acceptance_review",
         "complexity": "moderate",

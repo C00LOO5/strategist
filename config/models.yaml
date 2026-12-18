@@ -2,6 +2,7 @@
 # selected model locally. T3 discovery alone does not establish billing eligibility.
 # Suitability and efficiency are provisional local preferences.
 policy:
+  default_difficulty: 2
   unattended_wait_seconds: 28800
   interactive_wait_seconds: 900
   quality_at: 50
@@ -14,6 +15,9 @@ models:
   - provider: codex
     provider_instance_id: codex
     model: gpt-6.3-astra
+    roles:
+      planner: {priority: 100, effort: high}
+      reviewer: {priority: 95, effort: high}
     quota_pool: codex
     enabled: false
     model_evidence: t3_catalog
@@ -36,6 +40,9 @@ models:
   - provider: codex
     provider_instance_id: codex
     model: gpt-6.2-astra
+    roles:
+      planner: {priority: 90, effort: high}
+      reviewer: {priority: 100, effort: high}
     quota_pool: codex
     enabled: false
     model_evidence: t3_catalog
@@ -58,6 +65,9 @@ models:
   - provider: codex
     provider_instance_id: codex
     model: gpt-6.2-sol
+    roles:
+      planner: {priority: 75, effort: medium}
+      reviewer: {priority: 78, effort: high}
     quota_pool: codex
     enabled: false
     model_evidence: t3_catalog
@@ -101,6 +111,9 @@ models:
   - provider: codex
     provider_instance_id: codex
     model: gpt-6.1-sol
+    roles:
+      planner: {priority: 65, effort: medium}
+      reviewer: {priority: 65, effort: medium}
     quota_pool: codex
     enabled: false
     model_evidence: t3_catalog
@@ -123,6 +136,9 @@ models:
   - provider: codex
     provider_instance_id: codex
     model: gpt-6-astra
+    roles:
+      planner: {priority: 80, effort: high}
+      reviewer: {priority: 80, effort: high}
     quota_pool: codex
     enabled: false
     model_evidence: t3_catalog
@@ -165,6 +181,8 @@ models:
   - provider: antigravity
     provider_instance_id: antigravity
     model: gemini-4-hydrogen
+    roles:
+      planner: {priority: 50, effort: medium}
     quota_pool: gemini-models
     enabled: false
     model_evidence: t3_catalog
@@ -241,6 +259,9 @@ models:
   - provider: opencode_go
     provider_instance_id: opencode
     model: opencode-go/glm-5.4
+    roles:
+      planner: {priority: 92, effort: high}
+      reviewer: {priority: 85, effort: high}
     quota_pool: opencode-go
     enabled: false
     model_evidence: t3_catalog
@@ -260,6 +281,9 @@ models:
   - provider: opencode_go
     provider_instance_id: opencode
     model: opencode-go/kimi-k3.1-pro
+    roles:
+      planner: {priority: 70, effort: high}
+      reviewer: {priority: 75, effort: high}
     quota_pool: opencode-go
     enabled: false
     model_evidence: t3_catalog
@@ -298,6 +322,9 @@ models:
   - provider: opencode_go
     provider_instance_id: opencode
     model: opencode-go/gemini-4-argon
+    roles:
+      planner: {priority: 85, effort: high}
+      reviewer: {priority: 92, effort: high}
     quota_pool: opencode-go
     enabled: false
     model_evidence: t3_catalog
@@ -367,3 +394,90 @@ models:
     max_risk: low
     allowed_options:
       variant: ['t3:default', low, high, max]
+
+presets:
+  - level: 0
+    name: Easy
+    description: A bounded edit with obvious acceptance criteria, such as a typo or comment
+    review: on_request
+    planner:
+      - {provider: codex, instance: codex, model: gpt-6-luna, effort: low}
+      - {provider: antigravity, instance: antigravity, model: gemini-4-hydrogen, effort: low}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/claude-haiku-5-5, effort: low}
+      - {provider: codex, instance: codex, model: gpt-6.1-terra, effort: low}
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: medium}
+    reviewer:
+      - {provider: codex, instance: codex, model: gpt-6.1-sol, effort: medium}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: low}
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: medium}
+  - level: 1
+    name: Straightforward
+    description: A familiar local change, such as adding a unit test or input check
+    review: on_request
+    planner:
+      - {provider: antigravity, instance: antigravity, model: gemini-4-hydrogen, effort: medium}
+      - {provider: codex, instance: codex, model: gpt-6.1-terra, effort: medium}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/claude-haiku-5-5, effort: medium}
+      - {provider: codex, instance: codex, model: gpt-6.1-sol, effort: medium}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: low}
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: medium}
+    reviewer:
+      - {provider: codex, instance: codex, model: gpt-6.1-sol, effort: medium}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: medium}
+  - level: 2
+    name: Moderate
+    description: A feature spanning a few files with known interfaces and tests
+    review: on_request
+    planner:
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: medium}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.1-sol, effort: medium}
+      - {provider: antigravity, instance: antigravity, model: gemini-4-hydrogen, effort: high}
+    reviewer:
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.1-sol, effort: medium}
+  - level: 3
+    name: Hard
+    description: A cross-module change or subtle bug with competing explanations
+    review: on_request
+    planner:
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: high}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: high}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/glm-5.4, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.2-astra, effort: medium}
+    reviewer:
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.3-astra, effort: medium}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/glm-5.4, effort: high}
+  - level: 4
+    name: Complex
+    description: Subsystem design or refactoring with several interacting constraints
+    review: complex
+    planner:
+      - {provider: codex, instance: codex, model: gpt-6.2-astra, effort: high}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/glm-5.4, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.3-astra, effort: high}
+    reviewer:
+      - {provider: codex, instance: codex, model: gpt-6.3-astra, effort: high}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.2-astra, effort: high}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/glm-5.4, effort: high}
+  - level: 5
+    name: Very complex
+    description: A multi-subsystem migration with architectural trade-offs and invariants
+    review: complex
+    planner:
+      - {provider: codex, instance: codex, model: gpt-6.3-astra, effort: xhigh}
+      - {provider: codex, instance: codex, model: gpt-6.2-astra, effort: xhigh}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/glm-5.4, effort: high}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: high}
+      - {provider: codex, instance: codex, model: gpt-6.2-sol, effort: high}
+    reviewer:
+      - {provider: codex, instance: codex, model: gpt-6.3-astra, effort: xhigh}
+      - {provider: codex, instance: codex, model: gpt-6.2-astra, effort: high}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/kimi-k3.1-pro, effort: high}
+      - {provider: opencode_go, instance: opencode, model: opencode-go/glm-5.4, effort: high}

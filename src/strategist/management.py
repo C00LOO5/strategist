@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import get_args
 
+from strategist import presets
 from strategist.adapters import t3_mcp
 from strategist.adapters.codex import (
     CODEX_BLOCKER,
@@ -137,21 +138,26 @@ def add_commands(commands, models: argparse.ArgumentParser) -> None:
         "config", help="Inspect configuration or edit individual policy settings."
     )
     subcommands = config.add_subparsers(dest="action", required=True)
-    for action in ("show", "validate", "list", "get", "set", "reset"):
+    for action in ("show", "validate", "list", "get", "set", "reset", "presets"):
         command = subcommands.add_parser(action)
         _flags(command)
+        if action == "presets":
+            presets.add_commands(command, _flags)
         keys = tuple(RoutingPolicy.model_fields)
         if action in ("get", "set"):
             command.add_argument("key", choices=keys)
         if action == "set":
             command.add_argument(
-                "value", help="Percentage or duration, e.g. 30s, 15m, 8h."
+                "value",
+                help="Difficulty 0-5, percentage or duration, e.g. 30s, 15m, 8h.",
             )
         if action == "reset":
             target = command.add_mutually_exclusive_group(required=True)
             target.add_argument("key", nargs="?", metavar="KEY")
             target.add_argument(
-                "--all", action="store_true", help="Reset only policy settings."
+                "--all",
+                action="store_true",
+                help="Reset the seven resource settings. Reset default_difficulty by name.",
             )
     doctor = commands.add_parser(
         "doctor", help="Check local readiness without inference."
@@ -165,6 +171,33 @@ def add_commands(commands, models: argparse.ArgumentParser) -> None:
 
 def policy_command(args) -> int:
     path = getattr(args, "registry", None)
+    if args.action == "presets":
+        config = RoutingConfig.load(active_registry(path))
+        if args.operation:
+            model = None
+            if args.operation in ("primary", "add"):
+                model, _ = _match([(m, None) for m in config.models], args.model, None)
+            saved = presets.update(args, config, model)
+            if saved is None:
+                return 0
+            config = saved
+        selected = [
+            p for p in config.presets if args.level is None or p.level == args.level
+        ]
+        if getattr(args, "json", False):
+            _print(
+                {
+                    "default_difficulty": config.policy.default_difficulty,
+                    "presets": [p.model_dump() for p in selected],
+                }
+            )
+        else:
+            print(f"Default difficulty {config.policy.default_difficulty}")
+            if not selected:
+                print("No presets in this registry. Using ordinary role priorities.")
+            for preset in selected:
+                print(presets.describe(preset))
+        return 0
     key = getattr(args, "key", None)
     if key is not None and key not in RoutingPolicy.model_fields:
         raise ValueError("Unknown policy key. See strat config list.")
@@ -681,16 +714,15 @@ def _launch_checks(config: RoutingConfig, providers: dict, project: str) -> dict
         return {"project_verified": False, "reason": str(exc), "grants": {}}
     checks = {}
     grants = {}
-    for model in config.models:
-        selector = _selector(model.model, model.provider, model.provider_instance_id)
-        if selector not in providers[model.provider]["eligible_selectors"]:
-            continue
+
+    def probe(model: ModelEntry, allow_full: bool) -> dict:
         try:
             runtime = t3_mcp.launch_mode(
                 model.provider,
                 ProviderSelection(
                     instanceId=model.provider_instance_id, model=model.model
                 ),
+                allow_full,
             )
             if runtime not in grants:
                 try:
@@ -698,13 +730,23 @@ def _launch_checks(config: RoutingConfig, providers: dict, project: str) -> dict
                     grants[runtime] = None
                 except t3_mcp.CatalogError as exc:
                     grants[runtime] = str(exc)
-            checks[selector] = {
+            return {
                 "runtime": runtime,
                 "verified": grants[runtime] is None,
                 "reason": grants[runtime],
             }
         except t3_mcp.CatalogError as exc:
-            checks[selector] = {"verified": False, "reason": str(exc)}
+            return {"verified": False, "reason": str(exc)}
+
+    for model in config.models:
+        selector = _selector(model.model, model.provider, model.provider_instance_id)
+        if selector not in providers[model.provider]["eligible_selectors"]:
+            continue
+        checks[selector] = probe(model, True)
+        if model.provider == "opencode_go" and {"reasoning", "review"}.intersection(
+            model.capabilities
+        ):
+            checks[selector]["planning_review"] = probe(model, False)
     return {"project_verified": True, "grants": checks}
 
 
@@ -809,7 +851,7 @@ def doctor(args) -> int:
             "providers": providers,
             "routing_ready": routing_ready,
             "launch_checks": launch,
-            "readiness_limit": "Preflight checks project mapping and grant acceptance for a read. Launch permissions and admission are checked again at dispatch.",
+            "readiness_limit": "Trusted readiness covers at least one implementation route. Go planning and review require Auto. Check planning_review for those grants. Launch permissions and admission are checked again at dispatch.",
             "trusted_live_ready": trusted_ready,
             "strict_live_ready": False,
             "controlled_live_ready": False,

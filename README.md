@@ -1,4 +1,6 @@
-# Strategist 0.1.0
+# T3 Strategist v0.2.0
+
+**T3 Edition** | Windows | Python 3.12+ | MIT | [Release notes](RELEASE_NOTES.md)
 
 Strategist is a local, quota-aware coding orchestrator. LangGraph coordinates sequential work, the router checks eligibility, and SQLite records decisions and dispatch receipts. Dry runs are the default. `--live` opts into trusted T3 execution when the selected account, model, quota and project pass admission. `--live --strict` requires verified isolation and currently pauses before inference.
 
@@ -6,15 +8,23 @@ Strategist is a local, quota-aware coding orchestrator. LangGraph coordinates se
 
 Windows is the tested platform. Verification used Python 3.12, uv 0.13.10 and T3 Code 0.1.16. Use a normal PowerShell session with Git, uv and Python 3.12 or later. Live work also needs the running T3 Code desktop app, its `t3` CLI on PATH, and a configured provider. Strategist coordinates existing T3 projects and accounts.
 
-Clone the repository with its GitHub clone URL. From the checkout, run the following commands.
+**T3 Code is required for live execution.** This edition uses Codex, Antigravity and OpenCode Go through T3. OpenCode Free is excluded and Ollama has no verified automatic admission policy. Native execution backends are a possible future direction. Configuration inspection and saved reports work offline once dependencies are installed.
+
+For a new installation, clone the release and install from the checkout.
 
 ```powershell
+git clone --branch v0.2.0 https://github.com/C00LOO5/strategist.git
+Set-Location strategist
 uv sync --locked
 uv run --locked strat --version
 uv run --locked strat config validate
 ```
 
 **Keep the checkout and its `.venv` in place.** The command uses the checkout's configuration, quota script and private `state` directory. This release supports installation from source only.
+
+### Upgrading from v0.1.0
+
+Finish active runs before upgrading. Keep the existing checkout and its private `state` directory together. Back up that directory securely. Update the checkout to the release, then repeat `uv sync --locked`, `uv run --locked strat --version` and `uv run --locked strat config validate`. Check `uv run --locked strat config presets`. If an older local registry has no presets, review the [preset reset instructions](#editing-presets) before opting in. Existing billing confirmations and workflow snapshots stay local.
 
 ### Optional user command
 
@@ -50,6 +60,7 @@ strat quota
 strat models available --project .
 strat models available --project . --verbose
 strat run 'Fix the failing unit tests'
+strat run 'Trace an intermittent failure across the parser and cache' --difficulty 3
 strat run 'Fix the failing unit tests' --live
 strat run 'Review the failing unit tests' --live --interactive
 strat run 'Fix the failing unit tests' --live --strict
@@ -66,6 +77,7 @@ The default target for natural-language input is the caller’s directory. Struc
 
 ```powershell
 strat run 'Fix the failing unit tests' --live --wait 12h
+strat run 'Add a regression test for malformed input' --difficulty 1 --live
 strat run 'Update the documentation' --live --provider opencode_go
 strat run 'Fix the parser' --live --model gpt-6.2-sol --effort high --verbose
 strat status --latest
@@ -85,6 +97,90 @@ Automatic routing remains the default. On `run`, `--provider` limits every stage
 Raw workflow JSON from `run`, `resume`, `approve` and `status` may contain sensitive project text, model output and recovery data. Treat it and the local database as private. This checkout ignores `reports/`. When running in another project, choose a private location or check that project's ignore rules first.
 
 `strat report RUN_ID` reads saved records only. Markdown is the default. No inference or provider query runs. Use `--output FILE` to create a new file. Existing files are never overwritten. Reports omit raw transport and recovery data and redact common secret patterns. Task text and agent evidence can contain sensitive project information. **Review reports before sharing.** Missing historical runtime or recovery details remain unknown.
+
+### Choosing difficulty
+
+Choose how much reasoning you expect the task to need. The default is **2**. The CLI flag overrides the top-level `difficulty` in a workflow request, which overrides `policy.default_difficulty`. Use a single digit from 0 to 5. Difficulty never supplies a risk classification, grants permission, marks work essential or fixes the worker count. An easy change to a sensitive setting can still need high-risk approval and independent review.
+
+| Level | Example | Preferred planner | Preferred reviewer when needed |
+|---|---|---|---|
+| 0 Easy | Fix a typo or stale comment | GPT-6 Luna low | GPT-6.1 Sol medium |
+| 1 Straightforward | Add a unit test or local guard | Gemini 4 Hydrogen medium | GPT-6.1 Sol medium |
+| 2 Moderate | Add a feature across a few files with known interfaces | GPT-6.2 Sol medium | Kimi K3.1 Pro high |
+| 3 Hard | Investigate a cross-module bug with several plausible causes | GPT-6.2 Sol high | Kimi K3.1 Pro high |
+| 4 Complex | Redesign a subsystem with interacting constraints | GPT-6.2 Astra high | GPT-6.3 Astra high |
+| 5 Very complex | Migrate several subsystems while preserving invariants | GPT-6.3 Astra xhigh | GPT-6.3 Astra xhigh |
+
+These are editable engineering choices. The bundled definitions use `review: on_request` at 0–3. The caller or planner can require review. At 4–5, `review: complex` also requires review when the caller, planner or a worker assessment says the work is complex. **High risk always requires independent review.** An implementation can share its planner's model. Its reviewer must have a different identity from every implementation and correction.
+
+```powershell
+strat config presets
+strat config presets 3 --json
+strat config get default_difficulty
+strat config set default_difficulty 1
+strat config reset default_difficulty
+strat route --task spec.yaml --role planner --difficulty 3
+strat route --task spec.yaml --role reviewer --difficulty 3 --provider codex
+strat models available --verbose --project .
+```
+
+`config presets [LEVEL]` shows the configured order and efforts without contacting providers. Use `--registry FILE` for another registry. For a routing preview, put just the fields under `spec` from the structured example in `spec.yaml`. Inspect the JSON `selected`, `fallbacks`, `rejected` and `warnings` for the supplied requirements and available evidence. A saved catalog can expire. A preview with no catalog can show an unverified choice. Dispatch always requires current evidence. Standalone previews have no worker history. Use a workflow dry run with `--plan` to preview worker exclusions.
+
+### Editing presets
+
+Run `strat config presets edit 3` in a terminal. The editor shows the current order, exact provider, instance, model and effort. Enter an action such as `primary`, `add` or `effort`, then use the numbered role, model and effort menus as prompted. Candidate position 1 is the primary. Fallbacks start at 2. Use `reset` for a draft of the shipped level. Enter `save` to see the changes, then type `yes` to write them. Any other confirmation returns to editing. Enter `discard` or `q` at any prompt to exit. EOF and Ctrl+C during editing also discard the draft.
+
+For scripts use these commands. Replace `LEVEL` with a digit from 0 to 5 and `ROLE` with `planner` or `reviewer`. All commands support `--registry FILE`. All except `edit` support `--json`, with warnings on stderr.
+
+| After `strat config presets` | Effect |
+|---|---|
+| (nothing) or `LEVEL` | Inspect all six levels or one level. |
+| `primary LEVEL ROLE MODEL EFFORT` | Replace position 1. Remove an existing fallback first to promote it. |
+| `add LEVEL ROLE MODEL EFFORT` | Append a fallback. |
+| `remove LEVEL ROLE POSITION` | Remove a fallback. |
+| `move LEVEL ROLE FROM TO` | Move a fallback to its new final position, shifting the others. |
+| `effort LEVEL ROLE POSITION EFFORT` | Change the effort at any position. |
+| `review LEVEL on_request` or `review LEVEL complex` | Choose the review preference. Levels 4 and 5 retain the shipped complex-review requirement. High risk and explicit review requests always require review. |
+| `reset LEVEL` or `reset --all` | Restore one level or all six from the bundled defaults. |
+| `edit LEVEL` | Edit one level in memory before saving. |
+
+For example, starting from the shipped level 3, replace the planner and move the former primary into the first fallback slot. Each scripted command saves immediately.
+
+```powershell
+strat config presets primary 3 planner codex:codex:gpt-6.1-sol medium
+strat config presets add 3 planner gpt-6.2-sol high
+strat config presets move 3 planner 5 2
+strat config presets effort 3 reviewer 1 low
+strat config presets review 3 complex
+strat config presets 3 --json
+strat config presets reset 3
+```
+
+Use an unambiguous registered model name or the exact `provider:instance:model` selector. The saved identity always includes all three parts. Each role needs at least one candidate and cannot repeat an identity. Planners need `reasoning`, reviewers need `review`, and each effort must be registered for that provider and model. The six level names and definitions stay fixed. Preset writes validate the proposed lists offline, lock the registry, reject stale drafts and atomically replace the local file. If another editor saved changes, reopen the preset and reapply yours.
+
+Ordinary edits use `state/models.yaml`, starting from bundled settings on a fresh install. Preset resets leave the default difficulty, resources, profiles, provider switches and billing confirmations intact. The separate `strat config reset --all` resets only resource settings. Older registries without presets retain ordinary role ranking until `strat config presets reset --all` installs the six lists. The matching model profiles must already exist. New workflows snapshot their effective preset. Later edits leave that snapshot unchanged. Historical checkpoints without difficulty keep their earlier behavior.
+
+**Runtime precedence.** Explicit restrictions and admission checks filter candidates. Disabled or billing-unconfirmed entries can be listed but remain ineligible. Editing never checks live availability or grants permission. Current quota, catalog support, role qualification, risk limits and reviewer independence still apply. Explicit task preferences rank ahead of preset order. Within the eligible preset list the router prefers a healthier quota band, then the earlier position. Eligible unlisted models remain available through ordinary role ranking. Worker allocation stays dynamic.
+
+**Live acceptance limits.** Corrected post-escalation execution remains unverified live. Trusted execution does not provide strict technical isolation. Provider approval requests may require human intervention. Exact subscription savings remain unquantified.
+
+### Planner decisions and continuation
+
+Worker IDs use 1–64 ASCII letters, digits, underscores or hyphens. Dependencies must refer to exact IDs in the same plan and form no cycles. The T3 schema enforces length and worker counts. Strategist also checks the character set, dependency graph and caller criteria locally.
+
+Only `escalate` may supply a non-null `recommended_difficulty`. It must be an integer above the current level and at most 5. For `clarify`, `direct` and `delegated`, omit the field or use `null`, including after approval. An approved level is already part of the workflow state.
+
+The planner assesses work without editing files. It supplies acceptance criteria, verification instructions, capabilities, dependencies and risk for one worker or a bounded sequence of workers. Only caller-configured local checks execute in Strategist. The planner can suggest a worker using `recommendation: {provider: codex, instance: codex, model: gpt-6-luna}`. For one direct worker, `recommendation: planner` requests the actual planner model again. This costs **a second inference dispatch**, with fresh admission, worker effort, approval gates, verification and a separate receipt. Planning must return the risk assessment before a modifying stage can start. Instructions to avoid edits are behavioral. Auto does not guarantee read-only access.
+
+If essential information is missing, the planner can return `clarify` with its question in `rationale`. If the difficulty is substantially underestimated, it can return `escalate` with a higher `recommended_difficulty` and justification. Both require an assessment and an empty worker list. Each pauses the run before implementation. Inspect the recorded request first, then choose the command matching the pending state.
+
+```powershell
+strat status RUN_ID
+strat resume RUN_ID --live --answer "The public entry point is src/parser.py"
+strat resume RUN_ID --live --approve difficulty:4
+```
+
+Use the exact level requested. To record approval separately, run `strat approve RUN_ID --stage difficulty:4` and later `strat resume RUN_ID --live`. Without explicit approval the level stays unchanged. An answer or approved increase allows **one** follow-up planner dispatch in total, within the original limits. Further questions or escalations cannot trigger additional planning. Prior requirements and critical-action approvals still apply. To decline, leave the run paused or cancel it. Avoid secrets in answers, which are stored locally and passed to later agents. Reports show original and effective difficulty, the request and its rationale, without copying the raw answer field.
 
 ### Policy settings
 
@@ -107,7 +203,33 @@ strat config reset --all
 | efficient_at | 25 | Percentage between quality_at and reserve_at |
 | reserve_at | 10 | Positive percentage below efficient_at |
 
-Use whole seconds or a whole number followed by `s`, `m` or `h`. Edits validate the complete policy before atomic replacement. Add `--registry FILE` to target a separate registry. Reset affects only the seven settings above. Model profiles, provider switches, credentials, OAuth grants and the quota utility's separate cache are unaffected.
+Use whole seconds or a whole number followed by `s`, `m` or `h`. Edits validate the complete policy before atomic replacement. Add `--registry FILE` to target a separate registry. `config reset --all` resets only the seven resource settings above. Reset `default_difficulty` by name. Model profiles, difficulty presets, provider switches, credentials, OAuth grants and the quota utility's separate cache are unaffected.
+
+### Role-aware routing
+
+For `strat route`, `--role` defaults to `worker`. Supply whole-change requirements for `correction` and `reviewer` previews. Add `--quota-json FILE --catalog FILE` for an offline preview from saved evidence.
+
+The planner requires reasoning and retains caller complexity, risk, essential status and context size. Without a specification it starts at moderate complexity and low risk. No extra inference classifies the request. Workers can take smaller subtasks subject to caller floors. Corrections and reviewers cover the maximum complexity and risk and the union of required capabilities across the caller, plan and workers. Review also requires the review capability. Any high-risk assessment or independent review request makes review mandatory. The reviewer must differ from every implementation and correction by provider instance and model. A missing qualified reviewer pauses the workflow. Restore eligible capacity and resume. A zero review limit fails a run requiring review.
+
+Set optional `roles` on individual models in `state/models.yaml` or an explicit registry. For example, a Codex profile that allows both efforts can use
+
+```yaml
+roles:
+  planner: {priority: 75, effort: medium}
+  reviewer: {priority: 78, effort: high}
+```
+
+Priority is an integer from 0 to 100. A missing role or zero priority keeps ordinary ranking. A listed preset candidate uses the preset effort. Other candidates use role effort if present, then the profile default. Both the registry and catalog must support the option. These preferences never change service tiers, permissions or billing eligibility. The bundled values are engineering judgments and do not guarantee quality or cost savings.
+
+The router applies user restrictions and eligibility first. It then compares remaining candidates in order.
+
+1. Match the task's soft model preference, then its provider preference where applicable. Planner and reviewer jobs omit worker preferences.
+2. For planning and review, prefer eligible preset candidates. Compare their quota bands first, then their configured positions within each band. A healthier fallback can therefore win. An unsupported requested effort excludes that candidate.
+3. For unlisted planning and review candidates, prefer positive role priorities. Within this group prefer better bands. Within the efficient band for simple or moderate work, prefer balanced, then efficient, then premium. Compare higher role priorities next. Task labels never determine positive role preferences.
+4. For a direct worker requesting planner reuse, prefer the eligible model that actually planned the task, subject to caller choices. Ordinary workers and corrections have no preset model assignments.
+5. For remaining comparisons, favour models in the quality band or classed efficient. Prefer a matching task category on ordinary profiles, then efficient, balanced and premium in that order. Break ties by better quota band, then an exact planner recommendation for a worker, then provider instance and model ID in ascending order.
+
+Only the binding band is compared across providers. At the default thresholds, quality starts at 50%, efficient at 25% and reserve at 10%. Reserve permits premium only for high-risk or explicit essential work. Below reserve, all work must be explicitly essential. Exhausted capacity always blocks. Dispatch rechecks current evidence for the exact selection and each fallback.
 
 ### Structured request
 
@@ -117,6 +239,7 @@ Save this as `workflow.yaml` in the project directory and run `strat run --task 
 task: Update the installation instructions to include the supported Python version.
 project: .
 mode: direct
+difficulty: 0
 spec:
   category: documentation
   complexity: simple
@@ -142,7 +265,9 @@ checks:
 | `models configure MODEL` | Create or update a profile from exact T3 discovery. Use `--preferred-task`, `--capability`, `--efficiency`, `--allow-option ID=VALUE`, `--clear-option ID`, or `--default-option ID=VALUE`. Repeated option flags set multiple values. |
 | `providers list` / `providers info PROVIDER` / `providers enable PROVIDER` / `providers disable PROVIDER` | Manage logical provider groups without changing individual model toggles. |
 | `quota [--refresh] [--provider PROVIDER] [--json]` | Show the utility’s freshness, pools, windows, limits, and routing bands. |
-| `route --task TASK_SPEC.yaml` | Preview a pure routing decision for the `spec` fields in the request example. |
+| `route --task TASK_SPEC.yaml [--role ROLE] [--difficulty 0..5]` | Preview a planner, worker, correction or reviewer using the `spec` fields in the request example. |
+| `config presets [LEVEL] [--json]` | Inspect configured role order and effort for one level or all six. |
+| `config presets edit LEVEL` | Edit with an interactive preview. See [Editing presets](#editing-presets) for scripted changes and resets. |
 | `run` / `runs` / `status RUN_ID` / `report RUN_ID` | Submit, inspect or report on a workflow. Use `--latest` instead of an ID for status, resume and reports. |
 | `resume RUN_ID [--live]` / `approve RUN_ID [--stage ID]` / `cancel RUN_ID` | Continue, record a pending stage approval, or prevent future dispatches. |
 | `doctor` / `config show` / `config validate` | Inspect the local environment, active registry, and separate trusted and strict readiness without inference. |
@@ -167,23 +292,23 @@ Open T3 and register the exact project root. Run these commands in normal Window
 | --- | --- |
 | `strat models refresh --login` | **Read only** for **Strategist catalog**. Skip if the existing grant is valid. |
 | `strat t3-access auto login` | **Auto** for **Strategist Auto**. This authorizes ordinary live launches. |
-| `strat t3-access opencode-go login` | Optional **Full access** for **Strategist OpenCode Go**. Successful consent enables this preference for eligible Go dispatches across projects. |
+| `strat t3-access opencode-go login` | Optional **Full access** for **Strategist OpenCode Go**. Successful consent enables this preference for eligible Go workers and corrections across projects. |
 
 Use the T3 browser or pairing flow as prompted. Each grant is stored separately with Windows CurrentUser DPAPI under `state`, per local port. Run `strat models available --provider opencode_go --verbose` to check eligibility. Consent never enables a model or overrides billing and quota checks.
 
-Strategist sends an explicit runtime with MCP `t3_thread_launch` because the CLI can inherit a different project default. Codex, Antigravity and Go use Auto unless the separate Go grant is configured. Only a trusted, admitted `opencode-go/` model on the `opencode` instance can use Full access. Free stays excluded and Ollama's policy is unchanged. No global T3 settings change. Missing Auto consent pauses ordinary dispatch. A rejected or uncertain launch is held for reconciliation without retry.
+Strategist sends an explicit runtime with MCP `t3_thread_launch` because the CLI can inherit a different project default. Codex, Antigravity, all planners and all reviewers use Auto. Only trusted, admitted Go workers and corrections on the `opencode` instance with an exact `opencode-go/` model and the separate grant can use Full access. Other eligible Go jobs use Auto. Free stays excluded and Ollama's policy is unchanged. No global T3 settings change. Missing Auto consent pauses a job requiring Auto, even when Go Full access is available. A rejected or uncertain launch is held for reconciliation without retry.
 
 **Full access permits broad filesystem and shell operations outside the project.** T3 does not restrict this grant to Go. Strategist applies that restriction in its launch code. Only opt in for trusted work. Run `strat t3-access opencode-go revoke` with T3 open to revoke the saved grant and return future Go launches to Auto. Use `strat t3-access auto revoke` to revoke Auto separately. Revocation does not stop work already launched. Review older grants in T3 if you sign in again.
 
 ## Execution boundary and recovery
 
-**Strict execution isolation is unsupported in v0.1.0. Full Access provides no filesystem sandbox.** Managed dispatch limits cover only calls Strategist reserves. Internal provider tools, operations and delegation can occur outside those limits.
+**Strict execution isolation is unsupported in v0.2.0.** Auto cannot technically guarantee read-only behaviour. OpenCode Go Full Access provides no project confinement. Managed dispatch limits cover only calls Strategist reserves. Internal provider tools, operations and delegation can occur outside those limits.
 
 **Strategist cannot guarantee zero provider spending.** It checks current subscription allowances before each managed dispatch. Codex requires ordinary usage to be allowed, spend control to be clear and both credit flags to be false. Go requires an OK status on each reported window. Antigravity supplies remaining fractions by group. Missing, stale or invalid required evidence blocks the affected route. Check `strat quota --refresh` and `strat models available --project . --verbose`. Confirm that quota sources match the accounts in T3. Account controls and any provider charges remain your responsibility.
 
-Trusted mode passes the exact admitted model and options to T3 and instructs every agent to stay in scope, avoid delegation, other agents and model substitution, and avoid spending, commits or pushes. Strategist enforces admission on its own dispatches. Constraints on internal provider operations are behavioural instructions. Provider tools, automatic delegation, and model substitution remain outside that guarantee. Strict mode stays blocked until those paths can be constrained. The candidate native Codex adapter remains blocked in both modes. [T3 delegation](https://t3.codes/docs/subagents) · [T3 managed policy](https://t3.codes/docs/managed-policy) · [Codex app-server events](https://learn.chatgpt.com/docs/app-server)
+Trusted mode passes the exact admitted model and options to T3 and instructs every agent to stay in scope, avoid delegation, other agents and model substitution, and avoid spending, commits or pushes. Strategist enforces admission on its own dispatches. Constraints on internal provider operations are behavioural instructions. Provider tools, automatic delegation, and model substitution remain outside that guarantee. Strict mode stays blocked until those paths can be constrained. [T3 delegation](https://t3.codes/docs/subagents) · [T3 managed policy](https://t3.codes/docs/managed-policy) · [Codex app-server events](https://learn.chatgpt.com/docs/app-server)
 
-Doctor separates `routing_ready` from `trusted_live_ready`. When a route is eligible, it checks the exact project with the read grant and probes the selected launch grant using a read-only project list request. Inspect `launch_checks` for each selector. A successful preflight cannot guarantee permission to launch. Doctor never initiates sign-in or inference.
+Doctor separates `routing_ready` from `trusted_live_ready`. Trusted readiness requires storage and at least one usable implementation grant. Inspect `launch_checks.grants` by selector, including `planning_review` for the Auto check on eligible Go reasoning or review profiles. It checks project mapping and grant acceptance through read-only requests. A successful preflight cannot guarantee whole-workflow eligibility or permission to launch. Doctor never initiates sign-in or inference.
 
 Run Doctor in normal PowerShell if an agent sandbox denies access to T3’s host data directory. Doctor and model inspection default to the registered Strategist workspace from any caller directory. Use `--project PATH` to check a different target. Live dispatch checks that T3 recognizes its target before recording a new dispatch intent.
 
@@ -193,7 +318,7 @@ Existing runs stay in `state\orchestration.sqlite`. Checkpoints record the selec
 
 ### Resume after a T3 approval
 
-Automatic continuation after a T3 approval has regression coverage. Live verification of that specific path is still pending for v0.1.0.
+Automatic continuation after provider approval has regression coverage. A provider may still require human approval. Keep the original T3 thread available for reconciliation. The inspected T3 interfaces support archiving but do not expose automated individual-thread deletion.
 
 Keep the command running and the original T3 thread open. Respond to provider requests in T3. Strategist never answers them. It observes the original thread and run, then continues after successful completion and validation. Critical Strategist stages still require `strat approve RUN_ID` and explicit resume.
 
@@ -325,6 +450,10 @@ strat quota --json
 ```
 
 Expect an unchanged repository after the Antigravity run, passing unit tests and a separately admitted reviewer after the Codex run, and two sequential workers after the OpenCode Go planner. Inspect the results for the selected options and scope. Stop on any unexpected agent operation or ambiguous receipt.
+
+## Uninstallation
+
+Run `uv run --locked strat uninstall` from the checkout if you installed the optional Windows launcher. This removes its user PATH entry and launcher. Manage T3 grants separately before retiring a checkout. Keep private state secure if you need to retain reports or resume workflows.
 
 ## License
 

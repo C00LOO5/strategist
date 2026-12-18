@@ -18,6 +18,7 @@ from strategist.adapters.t3_catalog import T3Catalog
 from strategist.configuration import active_registry, seconds
 from strategist.discovery import admission_catalog, load_catalog
 from strategist.graph.models import ExecutionPlan, WorkflowRequest, WorkflowState
+from strategist.graph.planning import planner_spec, reviewer_spec
 from strategist.graph.runner import (
     DEFAULT_DATABASE,
     WorkflowRunner,
@@ -109,6 +110,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     preview.add_argument("--registry", type=Path)
     preview.add_argument(
+        "--role",
+        choices=("planner", "worker", "correction", "reviewer"),
+        default="worker",
+        help="Preview one job role. Review previews have no prior dispatch history.",
+    )
+    preview.add_argument(
         "--catalog", type=Path, help="Optional captured T3 capability catalog JSON."
     )
     quota = preview.add_mutually_exclusive_group()
@@ -179,6 +186,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     for command in (run, preview):
         command.add_argument(
+            "--difficulty",
+            choices=list("012345"),
+            help="Human-selected task difficulty (registry default 2), independent of risk.",
+        )
+        command.add_argument(
             "--provider",
             choices=management.GROUPS,
             help="Restrict every stage to this provider.",
@@ -201,6 +213,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     resume.add_argument(
         "--approve", help="Exact pending approval ID shown in run status."
+    )
+    resume.add_argument(
+        "--answer",
+        help="Answer the pending planner question and permit one follow-up planning dispatch.",
     )
     resume.add_argument(
         "--thread-id", help="T3 thread ID discovered during reconciliation."
@@ -315,6 +331,8 @@ def _request(args: argparse.Namespace) -> WorkflowRequest:
         value = getattr(args, key)
         if value is not None:
             data[key] = value
+    if args.difficulty is not None:
+        data["difficulty"] = int(args.difficulty)
     return WorkflowRequest.model_validate(data)
 
 
@@ -383,6 +401,7 @@ def _workflow_commands(args: argparse.Namespace) -> int:
                             "status",
                             "phase",
                             "dry_run",
+                            "difficulty",
                             "trust_mode",
                             "summary",
                             "reason",
@@ -460,6 +479,14 @@ def _workflow_commands(args: argparse.Namespace) -> int:
         )
     if args.command == "approve":
         assert recorded is not None
+        if (
+            recorded.approval_id
+            and recorded.approval_id.startswith("difficulty:")
+            and not args.stage
+        ):
+            raise ValueError(
+                f"Explicitly authorize the difficulty change with --stage {recorded.approval_id}."
+            )
         stage = args.stage or recorded.approval_id
         if stage is None:
             raise ValueError("The run has no pending stage approval.")
@@ -482,6 +509,7 @@ def _workflow_commands(args: argparse.Namespace) -> int:
             args.run_id,
             live=args.live,
             approve=args.approve,
+            answer=args.answer,
             recovery_thread_id=args.thread_id,
             recovery_output=recovery,
             project=args.project,
@@ -561,8 +589,22 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         task = TaskSpec.model_validate(read_yaml(args.task))
+        difficulty = (
+            int(args.difficulty)
+            if args.difficulty is not None
+            else registry.policy.default_difficulty
+        )
+        worker = args.role in ("worker", "correction")
+        if not worker and (args.model or args.effort):
+            raise ValueError(
+                "--model and --effort apply only to workers and corrections."
+            )
+        if args.role == "planner":
+            task = planner_spec(task)
+        elif args.role == "reviewer":
+            task = reviewer_spec(task)
         overrides = management.overrides(args, registry, task)
-        registry = overrides.scoped(registry, task, worker=True)
+        registry = overrides.scoped(registry, task, worker=worker)
         catalog = load_catalog(args.catalog)
 
         def preview(snapshot):
@@ -571,6 +613,8 @@ def main(argv: list[str] | None = None) -> int:
                 registry,
                 snapshot,
                 registry.policy,
+                role=args.role,
+                preset=registry.preset(difficulty),
                 catalog=catalog,
                 require_available=bool(args.provider or args.model or args.effort)
                 and catalog is not None,
@@ -589,6 +633,11 @@ def main(argv: list[str] | None = None) -> int:
                 decision.warnings.append(f"Quota query failed ({exc.error.kind}).")
             else:
                 decision = preview(quota)
+        decision.difficulty = difficulty
+        if not registry.presets and not worker:
+            decision.warnings.append(
+                "This registry has no presets. Using ordinary role priorities."
+            )
         print(decision.model_dump_json(indent=2, ensure_ascii=True))
         return 0 if decision.status == "selected" else 3
     except ValidationError as exc:

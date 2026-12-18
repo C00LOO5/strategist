@@ -6,7 +6,15 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from strategist.adapters.t3_catalog import T3Catalog
-from strategist.routing.registry import ModelEntry, ModelRegistry, RoutingPolicy
+from strategist.routing.registry import (
+    EFFORT_OPTIONS,
+    DifficultyPreset,
+    JobKind,
+    ModelEntry,
+    ModelIdentity,
+    ModelRegistry,
+    RoutingPolicy,
+)
 from strategist.schemas import (
     AllowancePool,
     ModelOption,
@@ -22,6 +30,7 @@ QuotaBand = Literal["quality", "efficient", "reserve", "essential_only"]
 _RISKS = ("low", "medium", "high")
 _COMPLEXITIES = ("simple", "moderate", "complex")
 _EFFICIENCIES = ("efficient", "balanced", "premium")
+_BANDS = ("quality", "efficient", "reserve", "essential_only")
 _REFRESH_REASONS = {"quota_unknown", "quota_stale", "quota_unavailable"}
 _DRIVERS = {
     "codex": "codex",
@@ -56,6 +65,7 @@ class RejectedModel(BaseModel):
 
 
 class RoutingDecision(BaseModel):
+    difficulty: int | None = None
     status: Literal["selected", "blocked"]
     selected: RoutingCandidate | None = None
     fallbacks: list[RoutingCandidate] = Field(default_factory=list)
@@ -66,14 +76,27 @@ class RoutingDecision(BaseModel):
     independent_review: bool = False
 
 
-def _selection(model: ModelEntry, task: TaskSpec) -> ProviderSelection:
+def _selection(
+    model: ModelEntry, task: TaskSpec, role: JobKind, preset: DifficultyPreset | None
+) -> tuple[ProviderSelection, int | None]:
     options = {option.id: option for option in model.default_options}
+    preference = model.roles.get(role)
+    effort = preference.effort if preference else None
+    position = None
+    if preset:
+        for index, candidate in enumerate(preset.choices(role)):
+            if candidate.matches(model):
+                position, effort = index, candidate.effort
+                break
+    if effort is not None:
+        key = EFFORT_OPTIONS[model.provider]
+        options[key] = ModelOption(id=key, value=effort)
     options.update((option.id, option) for option in task.required_options)
     return ProviderSelection(
         provider_instance_id=model.provider_instance_id,
         model=model.model,
         options=[options[key] for key in sorted(options)],
-    )
+    ), position
 
 
 def _eligibility(
@@ -81,6 +104,7 @@ def _eligibility(
     task: TaskSpec,
     options: list[ModelOption],
     registry: ModelRegistry,
+    role: JobKind,
 ) -> Admission | None:
     if not registry.providers.get(model.provider, True):
         return Admission(
@@ -108,7 +132,12 @@ def _eligibility(
             code="complexity",
             reason="The task exceeds the configured complexity ceiling.",
         )
-    missing = sorted(set(task.required_capabilities).difference(model.capabilities))
+    required = set(task.required_capabilities)
+    if role == "planner":
+        required.add("reasoning")
+    elif role == "reviewer":
+        required.add("review")
+    missing = sorted(required.difference(model.capabilities))
     if missing:
         return Admission(
             code="capabilities",
@@ -368,6 +397,8 @@ def check_admission(
     quota: QuotaSnapshot | None,
     policy: RoutingPolicy,
     *,
+    role: JobKind = "worker",
+    preset: DifficultyPreset | None = None,
     catalog: T3Catalog | None = None,
     now: datetime | None = None,
 ) -> Admission:
@@ -387,7 +418,7 @@ def check_admission(
             code="unregistered",
             reason="The exact provider instance and model are absent from the registry.",
         )
-    expected = _selection(model, task)
+    expected, _ = _selection(model, task, role, preset)
     if {op.id: op.value for op in selection.options} != {
         op.id: op.value for op in expected.options
     }:
@@ -395,7 +426,7 @@ def check_admission(
             code="options",
             reason="The dispatch options differ from the current task and registry selection.",
         )
-    denial = _eligibility(model, task, expected.options, registry)
+    denial = _eligibility(model, task, expected.options, registry, role)
     if denial is not None:
         return denial
     quota_check = quota_admission(model, task, quota, policy, now)
@@ -410,6 +441,10 @@ def route(
     quota: QuotaSnapshot | None,
     policy: RoutingPolicy,
     *,
+    role: JobKind = "worker",
+    preset: DifficultyPreset | None = None,
+    recommendation: ModelIdentity | None = None,
+    reuse_planner: bool = False,
     catalog: T3Catalog | None = None,
     require_available: bool = False,
     now: datetime | None = None,
@@ -422,10 +457,10 @@ def route(
     for model in sorted(
         registry.models, key=lambda item: (item.provider_instance_id, item.model)
     ):
-        selection = _selection(model, task)
+        selection, position = _selection(model, task, role, preset)
         availability = None
         policy_check = _eligibility(
-            model, task, selection.options, registry
+            model, task, selection.options, registry, role
         ) or quota_admission(model, task, quota, policy, now)
         if policy_check.code in _REFRESH_REASONS and model.provider not in (
             "opencode_free",
@@ -435,7 +470,9 @@ def route(
         if policy_check.allowed:
             availability = _availability(model, selection.options, catalog, policy, now)
             if availability is not None and (
-                availability.code != "availability_unverified" or require_available
+                availability.code != "availability_unverified"
+                or require_available
+                or (catalog is not None and (preset or role in ("planner", "reviewer")))
             ):
                 policy_check = availability
         if (
@@ -454,20 +491,61 @@ def route(
 
         preferred_model = task.preferred_model == model.model
         preferred_provider = task.preferred_provider == model.provider
-        preferred_task = task.category in model.preferred_tasks
         conserve = (
             policy_check.quota_band != "quality" and model.efficiency != "efficient"
         )
+        band = policy_check.quota_band
+        band_rank = _BANDS.index(band)
+        preference = model.roles.get(role)
+        priority = preference.priority if preference else 0
+        preferred_task = not priority and task.category in model.preferred_tasks
+        # A positive role priority opts into the preferred group. Neutral
+        # profiles retain the ordinary ordering, including older registries.
+        role_key = (1,)
+        reasons = [policy_check.reason]
+        # Conserve scarcer bands before comparing configured positions.
+        preset_key = (1,)
+        if position is not None:
+            preset_key = (0, band_rank, position)
+            reasons.append(
+                f"Difficulty {preset.level}, {role} choice {position + 1}, ordered within quota band."
+            )
+        recommended = (
+            role == "worker"
+            and recommendation is not None
+            and recommendation.matches(model)
+        )
+        if recommended:
+            reasons.append(
+                "Planner requested its model for a separate worker dispatch."
+                if reuse_planner
+                else "Planner recommendation breaks otherwise equal worker choices."
+            )
+        if priority and position is None:
+            class_rank = 0
+            if band == "efficient" and task.complexity != "complex":
+                class_rank = ("balanced", "efficient", "premium").index(
+                    model.efficiency
+                )
+                reasons.append(
+                    "Routine work in the efficient band favours balanced profiles."
+                )
+            role_key = (0, band_rank, class_rank, -priority)
+            reasons.append(f"Configured {role} priority {priority}.")
         key = (
             not preferred_model,
             not preferred_provider,
+            not (reuse_planner and recommended),
+            preset_key,
+            role_key,
             conserve,
             not preferred_task,
             _EFFICIENCIES.index(model.efficiency),
+            band_rank,
+            not recommended,
             model.provider_instance_id,
             model.model,
         )
-        reasons = [policy_check.reason]
         if preferred_model or preferred_provider:
             reasons.append("Matches an explicit task preference.")
         if preferred_task:
@@ -499,11 +577,21 @@ def route(
         warnings.append(
             "Some quota is unknown, stale, or unavailable. Refresh only if a new query is warranted."
         )
-    if task.independent_review:
+    needs_review = role != "reviewer" and (
+        task.independent_review
+        or task.risk == "high"
+        or (
+            preset is not None
+            and preset.review == "complex"
+            and task.complexity == "complex"
+        )
+    )
+    if needs_review:
         warnings.append(
-            "Independent review was requested and requires a separate routing decision."
+            "Independent review is required and needs a separate routing decision."
         )
     return RoutingDecision(
+        difficulty=preset.level if preset else None,
         status="selected" if ordered else "blocked",
         selected=ordered[0] if ordered else None,
         fallbacks=ordered[1:],
@@ -513,5 +601,5 @@ def route(
         else "No configured model meets task, billing, and quota requirements.",
         warnings=warnings,
         refresh_providers=sorted(refresh),
-        independent_review=task.independent_review,
+        independent_review=needs_review,
     )

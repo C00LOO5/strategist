@@ -33,11 +33,12 @@ from strategist.graph.planning import (
     job_prompt,
     parse_planner_output,
     planner_job,
-    planner_vocabulary,
+    planner_output_schema,
     review_requested,
     reviewer_job,
     validate_plan,
     worker_job,
+    worker_recommendation,
 )
 from strategist.graph.storage import DispatchJournal
 from strategist.graph.verification import verify_local
@@ -91,7 +92,7 @@ def build_graph(saver: SqliteSaver, database: Path, services: WorkflowServices):
     transitions = {
         "assess": ["route"],
         "route": ["route", "dispatch", "verify"],
-        "dispatch": ["collect", "reconcile"],
+        "dispatch": ["collect", "reconcile", "route"],
         "collect": ["route", "reconcile"],
         "verify": ["route"],
         "reconcile": ["collect"],
@@ -158,6 +159,10 @@ class _Nodes:
 
     def assess(self, state: WorkflowState) -> None:
         self.progress(f"Workflow {state.run_id} · {state.request.project}")
+        if state.difficulty is not None:
+            self.progress(
+                f"Difficulty {state.difficulty} | {state.preset.name if state.preset else 'ordinary role priorities'}"
+            )
         if state.request.mode == "delegated" and state.request.limits.workers < 2:
             _fail(state, "Delegated mode requires a worker limit of at least two.")
             return
@@ -178,6 +183,35 @@ class _Nodes:
 
     def _next_job(self, state: WorkflowState) -> Job | None:
         if state.plan is None:
+            if state.advice:
+                target = state.advice.recommended_difficulty
+                if target is None:
+                    if not state.answer:
+                        _pause(
+                            state,
+                            "Planner needs clarification. " + state.advice.rationale,
+                        )
+                        return None
+                else:
+                    stage = f"difficulty:{target}"
+                    if stage not in state.approved_jobs:
+                        state.approval_id = stage
+                        _pause(
+                            state,
+                            f"Approve difficulty {target} and one new planning dispatch to continue. "
+                            + state.advice.rationale,
+                        )
+                        return None
+                    if state.difficulty != target:
+                        upgraded = self.services.registry().preset(target)
+                        if state.preset and not upgraded:
+                            _pause(
+                                state,
+                                "Restore the difficulty registry before resuming the approved change.",
+                            )
+                            return None
+                        state.difficulty = target
+                        state.preset = upgraded
             return planner_job(state)
         # A blocked restricted preview must retry the same stage on resume.
         done = (
@@ -211,10 +245,11 @@ class _Nodes:
             if not state.request.limits.reviews:
                 _fail(
                     state,
-                    "Independent review was requested but this run allows zero reviews.",
+                    "Independent review is required but this run allows zero reviews. Start a new run with review capacity.",
                 )
                 return None
-            if not state.dry_run or "reviewer" not in done:
+            preview = state.routes.get("reviewer")
+            if not state.dry_run or not preview or not preview.selected:
                 return reviewer_job(state)
         if state.dry_run:
             state.status = "dry_run"
@@ -264,7 +299,7 @@ class _Nodes:
                     record.selected.selection.model,
                 )
                 for key, record in state.routes.items()
-                if key.startswith("worker:") and record.selected
+                if key.startswith(("worker:", "correction:")) and record.selected
             )
         return registry.model_copy(
             update={
@@ -285,8 +320,10 @@ class _Nodes:
     def _catalog(self) -> T3Catalog | None:
         try:
             return self.services.catalog()
-        except (OSError, ValidationError):
-            return None
+        except (OSError, ValidationError) as exc:
+            raise CatalogError(
+                "Unreadable or invalid T3 catalog. Refresh or replace it before retrying."
+            ) from exc
 
     def _guard(self, state: WorkflowState, job: Job) -> bool:
         backend = self.services.t3
@@ -320,6 +357,12 @@ class _Nodes:
         if job is None:
             return
         state.job = job
+        if job.spec.risk == "high" and not state.request.limits.reviews:
+            _fail(
+                state,
+                "High-risk work requires independent review. Start a new run with review capacity.",
+            )
+            return
         if not state.dry_run and not self._guard(state, job):
             return
         self.progress(f"{job.key} · Checking quota and availability")
@@ -346,26 +389,43 @@ class _Nodes:
                     "Worker override unavailable. " + " ".join(dict.fromkeys(reasons)),
                 )
                 return
+        recommendation, reuse = worker_recommendation(state, job)
         decision = route(
             job.spec,
             registry,
             quota,
             registry.policy,
+            role=job.kind,
+            preset=state.preset,
+            recommendation=recommendation,
+            reuse_planner=reuse,
             catalog=catalog,
-            require_available=state.overrides != Overrides()
+            require_available=(state.overrides != Overrides() or job.kind == "reviewer")
             and (not state.dry_run or catalog is not None),
         )
+        decision.difficulty = state.difficulty
         state.routes[job.key] = decision
         if decision.selected:
             selected = decision.selected
             self.progress(
                 f"{job.key} · Selected {selected.provider} / {selected.selection.model}"
             )
-        elif state.overrides != Overrides():
+        elif job.kind == "reviewer":
             reasons = dict.fromkeys(item.admission.reason for item in decision.rejected)
             _pause(
                 state,
-                f"No eligible model for {job.key}. "
+                "No qualified independent reviewer. Check quota and availability or enable "
+                "a qualified reviewer within the provider restriction. Use a different "
+                "model from every worker and correction. " + " ".join(reasons),
+            )
+            return
+        elif state.overrides != Overrides() or (
+            state.preset and (not state.dry_run or job.kind == "planner")
+        ):
+            reasons = dict.fromkeys(item.admission.reason for item in decision.rejected)
+            _pause(
+                state,
+                f"No eligible model for {job.key}. Check quota, catalog, profile options and restrictions. "
                 + (
                     " ".join(reasons)
                     or "Check provider restrictions and independent review requirements."
@@ -373,7 +433,11 @@ class _Nodes:
             )
             return
         if state.dry_run:
-            if state.plan is None:
+            if not decision.selected:
+                # Preserve the inspection-only exit code of unrestricted previews.
+                state.status = "dry_run"
+                state.summary = f"Blocked preview for {job.key}. {decision.explanation} Check enabled models, quota and catalog evidence."
+            elif state.plan is None:
                 state.status = "dry_run"
                 state.summary = "Planner route previewed. No AI assessment was performed. Supply a structured plan to preview worker routes."
             return
@@ -389,6 +453,16 @@ class _Nodes:
         recorded = state.dispatches.get(job.key)
         if recorded is not None:
             state.phase = "reconcile" if recorded.result is None else "collect"
+            return
+        # A pre-upgrade checkpoint may contain a job built with weaker floors.
+        # Only rebuild before reservation. Existing receipts always reconcile.
+        rebuild = {
+            "planner": planner_job,
+            "correction": correction_job,
+            "reviewer": reviewer_job,
+        }.get(job.kind)
+        if rebuild and rebuild(state) != job:
+            state.phase = "route"
             return
         if not self._guard(state, job):
             return
@@ -419,6 +493,8 @@ class _Nodes:
                     candidate.selection,
                     self._quota(),
                     registry.policy,
+                    role=job.kind,
+                    preset=state.preset,
                     catalog=self._catalog(),
                 )
                 checks.append(
@@ -426,15 +502,12 @@ class _Nodes:
                 )
                 if not admission.allowed:
                     continue
-                document = _output_type(job).model_json_schema()
+                document = (
+                    planner_output_schema(state, registry)
+                    if job.kind == "planner"
+                    else _output_type(job).model_json_schema()
+                )
                 prompt = job_prompt(state, job, registry)
-                if job.kind == "planner":
-                    categories, capabilities = planner_vocabulary(registry)
-                    fields = document["$defs"]["Assessment"]["properties"]
-                    if categories:
-                        fields["category"]["enum"] = categories
-                    if capabilities:
-                        fields["required_capabilities"]["items"]["enum"] = capabilities
                 if state.request.backend == "t3":
                     document = t3_output_schema(document)
                 schema.write_text(json.dumps(document), encoding="utf-8")
@@ -469,7 +542,11 @@ class _Nodes:
                     ):
                         _pause(state, "T3 dispatch identity changed since routing.")
                         return
-                    runtime = t3_mcp.launch_mode(profile.provider, candidate.selection)
+                    runtime = t3_mcp.launch_mode(
+                        profile.provider,
+                        candidate.selection,
+                        job.kind in ("worker", "correction"),
+                    )
                     request = ManagedLaunch(
                         **request.model_dump(),
                         project_id=project_id,
@@ -501,10 +578,16 @@ class _Nodes:
                 return
         state.phase = "route"
         reasons = dict.fromkeys(item.admission.reason for item in checks)
+        hint = (
+            " Check independent reviewer eligibility and availability."
+            if job.kind == "reviewer"
+            else ""
+        )
         _pause(
             state,
             f"Every candidate failed dispatch admission for {job.key}. "
-            + " ".join(reasons),
+            + " ".join(reasons)
+            + hint,
         )
 
     def _validate_output(
@@ -554,7 +637,10 @@ class _Nodes:
         try:
             output = self._validate_output(state, job, result.output)
             if isinstance(output, ExecutionPlan):
-                state.plan = output
+                if output.mode in ("escalate", "clarify"):
+                    state.advice = output
+                else:
+                    state.plan = output
             elif output.approval_reason:
                 _pause(
                     state,

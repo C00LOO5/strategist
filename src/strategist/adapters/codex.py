@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 from time import monotonic
 
+from strategist import __version__
 from strategist.adapters._environment import subprocess_environment
 from strategist.schemas import (
     AdapterError,
@@ -326,7 +327,9 @@ def discover_codex(timeout: float = 12) -> list[dict]:
     reader.start()
     try:
         call(
-            1, "initialize", {"clientInfo": {"name": "strategist", "version": "0.1.0"}}
+            1,
+            "initialize",
+            {"clientInfo": {"name": "strategist", "version": __version__}},
         )
         send({"method": "initialized"})
         data: list[dict] = []

@@ -1,15 +1,17 @@
 """Build jobs from a validated plan and keep user routing constraints intact."""
 
 import json
+from copy import deepcopy
 
 from strategist.graph.models import (
+    STEP_ID_MAX,
     Assessment,
     ExecutionPlan,
     Job,
     WorkflowState,
     WorkItem,
 )
-from strategist.routing.registry import RoutingConfig
+from strategist.routing.registry import ModelIdentity, RoutingConfig
 from strategist.schemas import TaskSpec
 
 _RISKS = ("low", "medium", "high")
@@ -49,6 +51,75 @@ def planner_vocabulary(registry: RoutingConfig) -> tuple[list[str], list[str]]:
     return categories, capabilities
 
 
+def planner_modes(state: WorkflowState) -> list[str]:
+    mode = state.request.mode
+    modes = ["direct"] if mode == "auto" else [mode]
+    if mode == "auto" and state.request.limits.workers >= 2:
+        modes.append("delegated")
+    if not state.advice:
+        modes.append("clarify")
+        if state.difficulty is not None and state.difficulty < 5:
+            modes.append("escalate")
+    return modes
+
+
+def planner_output_schema(state: WorkflowState, registry: RoutingConfig) -> dict:
+    """Constrain the submitted plan without narrowing historical checkpoint types."""
+    schema = ExecutionPlan.model_json_schema()
+    definitions = schema.pop("$defs")
+    categories, capabilities = planner_vocabulary(registry)
+    fields = definitions["Assessment"]["properties"]
+    if categories:
+        fields["category"]["enum"] = categories
+    if capabilities:
+        fields["required_capabilities"]["items"]["enum"] = capabilities
+
+    # A direct worker has no peers. Only a direct worker can reuse the planner.
+    worker = definitions["WorkItem"]
+    direct = deepcopy(worker)
+    direct["properties"]["depends_on"]["maxItems"] = 0
+    definitions["DirectWorker"] = direct
+    options = worker["properties"]["recommendation"]["anyOf"]
+    options[:] = [option for option in options if option.get("const") != "planner"]
+
+    # T3 0.1.16 rejects if/then and intersections of nullable unions. Use
+    # complete, disjoint object branches sharing the generated definitions.
+    modes = planner_modes(state)
+    properties = schema["properties"]
+    limits = {
+        "direct": (1, 1),
+        "delegated": (2, state.request.limits.workers),
+        "clarify": (0, 0),
+        "escalate": (0, 0),
+    }
+    branches = []
+    for mode in modes:
+        minimum, maximum = limits[mode]
+        workers = {**properties["workers"], "minItems": minimum, "maxItems": maximum}
+        if mode == "direct":
+            workers["items"] = {"$ref": "#/$defs/DirectWorker"}
+        required = list(schema["required"])
+        target = {"type": "null"}
+        if mode == "escalate":
+            assert state.difficulty is not None
+            required.append("recommended_difficulty")
+            target = {"type": "integer", "minimum": state.difficulty + 1, "maximum": 5}
+        fields = {
+            **properties,
+            "mode": {"const": mode},
+            "workers": workers,
+            "recommended_difficulty": target,
+        }
+        branches.append({**schema, "properties": fields, "required": required})
+    return {
+        "$defs": definitions,
+        "type": "object",
+        "title": schema["title"],
+        "properties": {"mode": {"type": "string", "enum": modes}},
+        "oneOf": branches,
+    }
+
+
 def parse_planner_output(state: WorkflowState, output: object) -> ExecutionPlan:
     # Correct only the label, never the work or the persisted receipt.
     if (
@@ -65,7 +136,21 @@ def parse_planner_output(state: WorkflowState, output: object) -> ExecutionPlan:
 def validate_plan(
     state: WorkflowState, plan: ExecutionPlan, registry: RoutingConfig | None = None
 ) -> None:
-    if state.request.mode != "auto" and plan.mode != state.request.mode:
+    advice = plan.mode in ("clarify", "escalate")
+    if advice:
+        if state.dry_run or state.advice is not None:
+            raise ValueError(
+                "A supplied plan or follow-up must be executable. Start a new run with clarified requirements."
+            )
+        if plan.mode == "escalate" and (
+            state.difficulty is None
+            or plan.recommended_difficulty is None
+            or plan.recommended_difficulty <= state.difficulty
+        ):
+            raise ValueError(
+                "Escalation requires a higher difficulty than the current selection."
+            )
+    elif state.request.mode != "auto" and plan.mode != state.request.mode:
         raise ValueError(f"The caller requires {state.request.mode} mode.")
     if len(plan.workers) > state.request.limits.workers:
         raise ValueError(
@@ -74,7 +159,7 @@ def validate_plan(
     criteria = {
         criterion for item in plan.workers for criterion in item.acceptance_criteria
     }
-    if not set(state.request.acceptance_criteria) <= criteria:
+    if not advice and not set(state.request.acceptance_criteria) <= criteria:
         raise ValueError(
             "The plan must retain the caller's acceptance criteria verbatim."
         )
@@ -98,68 +183,85 @@ def validate_plan(
             raise ValueError(" ".join(errors))
 
 
+def _requirements(state: WorkflowState) -> list[TaskSpec | Assessment]:
+    requirements: list[TaskSpec | Assessment] = []
+    if state.request.spec:
+        requirements.append(state.request.spec)
+    if state.advice:
+        requirements.append(state.advice.assessment)
+    if state.plan:
+        requirements.append(state.plan.assessment)
+        requirements.extend(item.assessment for item in state.plan.workers)
+    return requirements
+
+
 def review_requested(state: WorkflowState) -> bool:
-    return bool(
-        (state.request.spec and state.request.spec.independent_review)
+    return any(
+        item.independent_review
+        or item.risk == "high"
         or (
-            state.plan
-            and (
-                state.plan.assessment.independent_review
-                or any(
-                    item.assessment.independent_review for item in state.plan.workers
-                )
-            )
+            state.preset is not None
+            and state.preset.review == "complex"
+            and item.complexity == "complex"
         )
+        for item in _requirements(state)
     )
 
 
-def _execution_spec(state: WorkflowState, assessment: Assessment) -> TaskSpec:
+def _execution_spec(state: WorkflowState, worker: Assessment | None = None) -> TaskSpec:
+    """Only individual workers may use a smaller subtask complexity."""
     assert state.plan is not None
     given = state.request.spec
-    floor = (
-        (state.plan.assessment, given)
-        if given is not None
-        else (state.plan.assessment,)
-    )
+    if worker is None:
+        inputs = complexities = _requirements(state)
+    else:
+        complexities = [worker, given] if given else [worker]
+        if state.advice:
+            complexities.append(state.advice.assessment)
+        inputs = [state.plan.assessment, *complexities]
     spec = given.model_dump() if given else {}
     spec.update(
-        category=assessment.category,
-        complexity=max(
-            [assessment.complexity, *([given.complexity] if given else [])],
-            key=_COMPLEXITIES.index,
-        ),
-        risk=max([assessment.risk, *(item.risk for item in floor)], key=_RISKS.index),
+        category=(worker or state.plan.assessment).category,
+        complexity=max((i.complexity for i in complexities), key=_COMPLEXITIES.index),
+        risk=max((i.risk for i in inputs), key=_RISKS.index),
         required_capabilities=sorted(
-            {
-                *assessment.required_capabilities,
-                *(
-                    capability
-                    for item in floor
-                    for capability in item.required_capabilities
-                ),
-            }
+            {c for i in inputs for c in i.required_capabilities}
         ),
         independent_review=review_requested(state),
     )
     return TaskSpec.model_validate(spec)
 
 
+def planner_spec(given: TaskSpec | None) -> TaskSpec:
+    return TaskSpec(
+        category="planning",
+        complexity=given.complexity if given else "moderate",
+        risk=given.risk if given else "low",
+        context_tokens=given.context_tokens if given else None,
+        required_capabilities=["reasoning"],
+        essential=bool(given and given.essential),
+        independent_review=bool(
+            given and (given.independent_review or given.risk == "high")
+        ),
+    )
+
+
 def planner_job(state: WorkflowState) -> Job:
     given = state.request.spec
+    spec = planner_spec(given)
+    if state.advice:
+        previous = state.advice.assessment
+        spec.complexity = max(
+            spec.complexity, previous.complexity, key=_COMPLEXITIES.index
+        )
+        spec.risk = max(spec.risk, previous.risk, key=_RISKS.index)
+        spec.independent_review = review_requested(state)
     return Job(
-        key="planner",
+        key="planner:2" if state.advice else "planner",
         kind="planner",
-        spec=TaskSpec(
-            category="planning",
-            required_capabilities=["reasoning"],
-            essential=bool(given and given.essential),
-        ),
+        spec=spec,
         approval_reason=state.request.approval_reason
-        or (
-            "The caller marked the task high risk."
-            if given and given.risk == "high"
-            else None
-        ),
+        or ("The task is classified as high risk." if spec.risk == "high" else None),
     )
 
 
@@ -172,6 +274,7 @@ def worker_job(state: WorkflowState, item: WorkItem) -> Job:
         criteria=item.acceptance_criteria,
         approval_reason=item.approval_reason
         or state.plan.approval_reason
+        or (state.advice and state.advice.approval_reason)
         or state.request.approval_reason,
     )
 
@@ -181,7 +284,7 @@ def correction_job(state: WorkflowState) -> Job:
     return Job(
         key=f"correction:{len(state.corrections) + 1}",
         kind="correction",
-        spec=_execution_spec(state, state.plan.assessment),
+        spec=_execution_spec(state),
         criteria=list(
             dict.fromkeys(
                 criterion
@@ -189,7 +292,44 @@ def correction_job(state: WorkflowState) -> Job:
                 for criterion in worker.acceptance_criteria
             )
         ),
-        approval_reason=state.plan.approval_reason or state.request.approval_reason,
+        approval_reason=state.plan.approval_reason
+        or (state.advice and state.advice.approval_reason)
+        or state.request.approval_reason,
+    )
+
+
+def worker_recommendation(
+    state: WorkflowState, job: Job
+) -> tuple[ModelIdentity | None, bool]:
+    if job.kind != "worker" or not state.plan:
+        return None, False
+    item = next(w for w in state.plan.workers if job.key == f"worker:{w.id}")
+    if item.recommendation != "planner":
+        return item.recommendation, False
+    # Resolve against the dispatched identity, including any admission fallback.
+    key = "planner:2" if state.advice else "planner"
+    record = state.dispatches.get(key)
+    decision = state.routes.get(key)
+    if record and decision and decision.selected:
+        for c in (decision.selected, *decision.fallbacks):
+            if c.selection == record.selection:
+                return ModelIdentity(
+                    provider=c.provider,
+                    instance=c.selection.provider_instance_id,
+                    model=c.selection.model,
+                ), True
+    return None, False
+
+
+def reviewer_spec(task: TaskSpec) -> TaskSpec:
+    # Worker-specific model preferences and options do not bind the reviewer.
+    return TaskSpec(
+        category="review",
+        complexity=task.complexity,
+        risk=task.risk,
+        context_tokens=task.context_tokens,
+        required_capabilities=sorted({"review", *task.required_capabilities}),
+        essential=task.essential,
     )
 
 
@@ -198,13 +338,7 @@ def reviewer_job(state: WorkflowState) -> Job:
     return Job(
         key="reviewer" if not state.reviews else f"reviewer:{len(state.reviews) + 1}",
         kind="reviewer",
-        spec=TaskSpec(
-            category="review",
-            complexity=state.plan.assessment.complexity,
-            risk=state.plan.assessment.risk,
-            required_capabilities=["review"],
-            essential=bool(state.request.spec and state.request.spec.essential),
-        ),
+        spec=reviewer_spec(_execution_spec(state)),
     )
 
 
@@ -220,6 +354,14 @@ def job_prompt(state: WorkflowState, job: Job, registry: RoutingConfig) -> str:
         "equivalent (e.g. mcp__t3_code__t3_submit_output) over generic MCP wrappers."
     )
     prompt = [controls, "Original task:\n" + request.task]
+    if state.answer:
+        prompt.append(
+            "Clarification from the caller:\n"
+            + json.dumps(
+                {"question": state.advice.rationale, "answer": state.answer},
+                ensure_ascii=False,
+            )
+        )
     if job.kind == "planner":
         categories, capabilities = planner_vocabulary(registry)
         mode_rule = (
@@ -230,12 +372,55 @@ def job_prompt(state: WorkflowState, job: Job, registry: RoutingConfig) -> str:
         prompt.extend(
             (
                 (
-                    "Assess and plan without editing project files. Valid modes: direct requires exactly one worker; "
+                    "Assess and plan without editing project files. For executable plans, direct requires exactly one worker and "
                     "delegated requires at least two workers. Independent review does not count as a worker. "
                     f"Maximum workers: {request.limits.workers}. {mode_rule} "
-                    "Describe each subtask and its dependencies. "
+                    f"Use unique worker IDs of 1 to {STEP_ID_MAX} ASCII letters, digits, underscores or hyphens. "
+                    "Use exact IDs in depends_on, with no duplicates, unknown IDs or cycles. Use [] for no dependencies. "
+                    "Give each worker a nonblank instruction and a nonempty list of distinct, nonblank acceptance criteria. "
+                    "Include a rationale and an assessment with independent_review for the plan, and an assessment for each worker. "
                     "Retain all caller criteria verbatim. Identify critical actions that need prior approval. "
-                    "Propose work requirements only and leave model selection to the orchestrator."
+                    "Specify verification steps and evidence in instructions and acceptance criteria. "
+                    "Decide whether independent review adds value. High risk always requires review. "
+                    "Leave final model selection to the orchestrator. Each worker may optionally recommend "
+                    "a provider, instance and model triple using recommendation. For safe single-worker work "
+                    "use recommendation='planner' to request your own model in a SEPARATE admitted worker dispatch. "
+                    "Do no implementation in this planning dispatch."
+                ),
+                (
+                    f"Authorized effective difficulty {state.difficulty}. {state.preset.description if state.preset else ''} "
+                    "For direct, delegated and clarify, omit recommended_difficulty or set it to null. "
+                    "Never copy the current level into that field. "
+                    f"Review policy {state.preset.review if state.preset else 'on_request'}. "
+                    "The complex policy also requires review for complex assessments. "
+                    "Assess risk and complexity independently of difficulty. Use as few workers as useful."
+                ),
+                (
+                    "This is the only follow-up. Return an executable plan preserving prior requirements. "
+                    "The effective difficulty is already authorized. Set recommended_difficulty to null or omit it. "
+                    "The prior request has been resolved. Do not request another escalation or clarification. "
+                    "Previous assessment and rationale: "
+                    + state.advice.model_dump_json(
+                        include={"assessment", "rationale", "approval_reason"}
+                    )
+                    if state.advice
+                    else "If essential information is missing use mode clarify with the question in rationale. "
+                    "Only if the schema allows escalate and the task is substantially harder than expected, "
+                    "recommend a higher level using mode escalate, recommended_difficulty (at most 5) and a justification in rationale. "
+                    "Either request must include your assessment and an empty workers list. "
+                    "Never raise difficulty yourself."
+                ),
+                "Optional model recommendation identities: "
+                + json.dumps(
+                    [
+                        {
+                            "provider": m.provider,
+                            "instance": m.provider_instance_id,
+                            "model": m.model,
+                        }
+                        for m in registry.models
+                        if m.enabled and m.billing_verified
+                    ]
                 ),
                 "For the overall assessment and every worker, use only these exact registry labels: "
                 + json.dumps(

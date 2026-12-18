@@ -75,13 +75,22 @@ class WorkflowRunner:
         project = Path(request.project)
         if project.is_dir():
             request = request.model_copy(update={"project": str(project.resolve())})
-        policy = self.services.registry().policy
+        config = self.services.registry()
+        policy = config.policy
+        level = (
+            request.difficulty
+            if request.difficulty is not None
+            else policy.default_difficulty
+        )
+        request = request.model_copy(update={"difficulty": level})
         window = (
             policy.unattended_wait_seconds
             if unattended
             else policy.interactive_wait_seconds
         )
         state = WorkflowState(
+            difficulty=level,
+            preset=config.preset(level),
             unattended=unattended,
             overrides=overrides or Overrides(),
             approval_wait_seconds=window if wait is None else wait,
@@ -117,6 +126,7 @@ class WorkflowRunner:
         *,
         live: bool = False,
         approve: str | None = None,
+        answer: str | None = None,
         recovery_thread_id: str | None = None,
         recovery_output: JsonValue = None,
         project: str | None = None,
@@ -138,6 +148,7 @@ class WorkflowRunner:
             if state.status == "running":
                 if (
                     approve is not None
+                    or answer is not None
                     or recovery_thread_id is not None
                     or recovery_output is not None
                     or project is not None
@@ -146,6 +157,21 @@ class WorkflowRunner:
                         "Resume the interrupted checkpoint before supplying approval or recovery data."
                     )
                 return self._invoke(saver, state, replay=True)
+            if answer is not None:
+                if (
+                    not answer.strip()
+                    or state.phase != "route"
+                    or not state.advice
+                    or state.advice.mode != "clarify"
+                    or state.answer is not None
+                    or state.approval_id
+                    or state.plan is not None
+                    or approve is not None
+                ):
+                    raise ValueError(
+                        "Provide a nonempty answer only for a pending planner question."
+                    )
+                state.answer = answer.strip()
             if approve is not None and state.approval_id != approve:
                 raise ValueError(
                     "The supplied approval does not match the pending workflow stage."
@@ -200,6 +226,7 @@ class WorkflowRunner:
             if (
                 state.status != "paused"
                 or not state.approval_id
+                or (state.approval_id.startswith("difficulty:") and not stage)
                 or stage not in (None, state.approval_id)
             ):
                 raise ValueError("The run has no matching pending stage approval.")

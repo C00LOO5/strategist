@@ -4,7 +4,7 @@ import json
 import re
 from collections import Counter
 
-from strategist.graph.models import WorkflowState
+from strategist.graph.models import STEP_ID_MAX, WorkflowState
 from strategist.graph.workflow import TRUSTED_LIMITATION
 
 
@@ -16,6 +16,15 @@ def next_action(state: WorkflowState) -> str:
             else ""
         )
     resume = f"strat resume {state.run_id}" + ("" if state.dry_run else " --live")
+    if state.approval_id and state.approval_id.startswith("difficulty:"):
+        return f"Review the recommendation. If authorized, {resume} --approve {state.approval_id}"
+    if (
+        state.advice
+        and state.advice.mode == "clarify"
+        and not state.answer
+        and state.phase == "route"
+    ):
+        return f'Provide the missing information with {resume} --answer "..."'
     if state.approval_id:
         return f"Review {state.approval_id}. If authorized, strat approve {state.run_id} then {resume}"
     if state.status == "running":
@@ -61,6 +70,10 @@ def summary(state: WorkflowState, *, verbose: bool = False, quiet: bool = False)
         f"Managed dispatches: {len(state.dispatches)}",
     ]
     if not quiet:
+        if state.difficulty is not None:
+            lines.append(
+                f"Difficulty {state.difficulty} {state.preset.name if state.preset else '(ordinary role priorities)'}"
+            )
         for key, item in selections(state).items():
             runtime = item["runtime"] or (
                 "preview" if state.dry_run else "runtime unrecorded"
@@ -143,7 +156,7 @@ def _clean(value, field=None):
     if isinstance(value, str):
         # Validated plan identifiers and stage references are structural.
         if field in {"id", "depends_on", "approval_id"} and re.fullmatch(
-            r"(?:worker:)?[a-zA-Z0-9_-]{1,32}", value
+            rf"(?:worker:)?[a-zA-Z0-9_-]{{1,{STEP_ID_MAX}}}", value
         ):
             return value
         value = re.sub(
@@ -192,6 +205,8 @@ def report(state: WorkflowState, fmt: str) -> str:
             "dry_run",
             "trust_mode",
             "approval_wait_seconds",
+            "difficulty",
+            "advice",
             "unattended",
             "overrides",
             "plan",
@@ -214,6 +229,9 @@ def report(state: WorkflowState, fmt: str) -> str:
             "error": result.error.detail if result and result.error else None,
         }
     data.update(
+        initial_difficulty=state.request.difficulty,
+        difficulty_name=state.preset.name if state.preset else None,
+        review_policy=state.preset.review if state.preset else None,
         dispatch_count=len(dispatches),
         task=state.request.task,
         project=state.request.project,
@@ -244,6 +262,11 @@ def report(state: WorkflowState, fmt: str) -> str:
     for key in (
         "task",
         "project",
+        "initial_difficulty",
+        "difficulty",
+        "difficulty_name",
+        "review_policy",
+        "advice",
         "trust_mode",
         "overrides",
         "approval_wait_seconds",
@@ -260,7 +283,10 @@ def report(state: WorkflowState, fmt: str) -> str:
         "limitations",
     ):
         value = data[key]
-        if not value and key != "approval_wait_seconds":
+        if value is None or (
+            not value
+            and key not in ("approval_wait_seconds", "difficulty", "initial_difficulty")
+        ):
             continue
         lines.extend(
             ["", "## " + key.replace("_", " ").capitalize(), "", *_details(value)]

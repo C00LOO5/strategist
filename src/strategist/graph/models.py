@@ -12,7 +12,13 @@ from pydantic import (
     model_validator,
 )
 
-from strategist.routing.registry import Overrides
+from strategist.routing.registry import (
+    Difficulty,
+    DifficultyPreset,
+    JobKind,
+    ModelIdentity,
+    Overrides,
+)
 from strategist.routing.router import Admission, RoutingDecision
 from strategist.schemas import (
     Argument,
@@ -24,7 +30,14 @@ from strategist.schemas import (
 )
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-StepID = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,32}$")]
+STEP_ID_MAX = 64
+# T3 drops regex patterns. Keep length bounds as separate JSON Schema keywords.
+StepID = Annotated[
+    str,
+    StringConstraints(
+        min_length=1, max_length=STEP_ID_MAX, pattern=r"^[a-zA-Z0-9_-]+$"
+    ),
+]
 Phase = Literal["assess", "route", "dispatch", "collect", "verify", "reconcile"]
 TrustMode = Literal["trusted", "strict"]
 
@@ -49,11 +62,16 @@ class Assessment(WorkflowModel):
 
 
 class WorkItem(WorkflowModel):
+    recommendation: ModelIdentity | Literal["planner"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     id: StepID
     instruction: Text
     assessment: Assessment
-    depends_on: list[StepID]
-    acceptance_criteria: list[Text] = Field(min_length=1)
+    depends_on: list[StepID] = Field(json_schema_extra={"uniqueItems": True})
+    acceptance_criteria: list[Text] = Field(
+        min_length=1, json_schema_extra={"uniqueItems": True}
+    )
     approval_reason: Text | None = None
 
     @model_validator(mode="after")
@@ -67,13 +85,32 @@ class WorkItem(WorkflowModel):
 
 class ExecutionPlan(WorkflowModel):
     assessment: Assessment
-    mode: Literal["direct", "delegated"]
+    mode: Literal["direct", "delegated", "clarify", "escalate"]
+    recommended_difficulty: Difficulty | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     rationale: Text
-    workers: list[WorkItem] = Field(min_length=1)
+    workers: list[WorkItem]
     approval_reason: Text | None = None
 
     @model_validator(mode="after")
     def valid_dependencies(self) -> Self:
+        if (self.mode == "escalate") != (self.recommended_difficulty is not None):
+            raise ValueError(
+                "Escalation requires recommended_difficulty. Omit it or use null for all other modes."
+            )
+        if self.mode in ("clarify", "escalate"):
+            if self.workers:
+                raise ValueError(
+                    "A planning question or escalation cannot authorize work."
+                )
+            return self
+        if not self.workers:
+            raise ValueError("An execution plan requires workers.")
+        if self.mode != "direct" and any(
+            w.recommendation == "planner" for w in self.workers
+        ):
+            raise ValueError("Planner reuse requires one direct worker.")
         if (self.mode == "direct") != (len(self.workers) == 1):
             raise ValueError(
                 "A direct plan needs one worker and a delegated plan needs at least two."
@@ -124,6 +161,7 @@ class LocalCheck(WorkflowModel):
 
 
 class WorkflowRequest(WorkflowModel):
+    difficulty: Difficulty | None = None
     task: Text
     project: Argument
     mode: Literal["auto", "direct", "delegated"] = "direct"
@@ -185,7 +223,7 @@ class VerificationResult(WorkflowModel):
 
 class Job(WorkflowModel):
     key: str
-    kind: Literal["planner", "worker", "correction", "reviewer"]
+    kind: JobKind
     spec: TaskSpec
     criteria: list[str] = Field(default_factory=list)
     approval_reason: str | None = None
@@ -206,6 +244,11 @@ class CandidateCheck(WorkflowModel):
 
 
 class WorkflowState(WorkflowModel):
+    # Older checkpoints have neither difficulty nor a preset. Never retrofit them.
+    difficulty: Difficulty | None = None
+    preset: DifficultyPreset | None = None
+    advice: ExecutionPlan | None = None
+    answer: Text | None = None
     run_id: str
     request: WorkflowRequest
     dry_run: bool

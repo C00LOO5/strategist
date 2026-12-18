@@ -10,7 +10,7 @@ import yaml
 
 from strategist.graph.storage import run_lock
 from strategist.paths import CONFIG_DIR, STATE_DIR
-from strategist.routing.registry import RoutingConfig, RoutingPolicy
+from strategist.routing.registry import RoutingConfig, RoutingPolicy, parse_difficulty
 
 DEFAULT_REGISTRY = CONFIG_DIR / "models.yaml"
 LOCAL_REGISTRY = STATE_DIR / "models.yaml"
@@ -31,9 +31,14 @@ def update_policy(
     def modify(config: RoutingConfig) -> None:
         data = config.policy.model_dump()
         if key is None:
-            data.update(defaults)
+            # Keep reset --all scoped to the original seven resource settings.
+            data.update(
+                {k: v for k, v in defaults.items() if k != "default_difficulty"}
+            )
         elif value is None:
             data[key] = defaults[key]
+        elif key == "default_difficulty":
+            data[key] = parse_difficulty(value)
         elif key.endswith("_seconds"):
             data[key] = seconds(value)
             if key == "max_catalog_age_seconds" and data[key] > 300:

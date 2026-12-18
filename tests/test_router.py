@@ -645,3 +645,214 @@ def test_cli_selects_from_a_windows_quota_file_without_network(
     assert decision["selected"]["availability"] == "unverified"
     quota_adapter.assert_not_called()
     t3_adapter.assert_not_called()
+
+
+def role_profile(name="z", **fields):
+    return model(
+        **{
+            "model": name,
+            "efficiency": "premium",
+            "capabilities": ["reasoning", "review", "code"],
+            "allowed_options": {"reasoningEffort": ["low", "medium", "high"]},
+            "default_options": [{"id": "reasoningEffort", "value": "low"}],
+            "roles": {
+                "planner": {"priority": 95, "effort": "high"},
+                "reviewer": {"priority": 80, "effort": "medium"},
+            },
+            **fields,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "role,effort",
+    [
+        ("planner", "high"),
+        ("reviewer", "medium"),
+        ("worker", "low"),
+        ("correction", "low"),
+    ],
+)
+def test_role_effort_checked_at_preview_and_admission(role, effort):
+    item = role_profile()
+    task = TaskSpec(category="coding")
+    models = ModelRegistry(models=[item])
+    result = preview(task, [item], quota(), role=role, catalog=catalog(item))
+    selection = result.selected.selection
+    assert selection.options == [ModelOption(id="reasoningEffort", value=effort)]
+
+    def admit():
+        return check_admission(
+            task,
+            models,
+            selection,
+            quota(),
+            POLICY,
+            role=role,
+            catalog=catalog(item),
+            now=NOW,
+        )
+
+    assert admit().allowed
+    selection.options = []
+    assert admit().code == "options"
+    item.allowed_options["reasoningEffort"].remove(effort)
+    with pytest.raises(ValidationError):
+        ModelRegistry(models=[item])
+
+
+def test_invalid_role_configuration_or_current_option_evidence():
+    for roles in (
+        {"planner": {"effort": "unknown"}},
+        {"reviewer": {"priority": 101}},
+        {"coding": {"priority": 50}},
+    ):
+        with pytest.raises(ValidationError):
+            role_profile(roles=roles)
+    item = role_profile()
+    limited = role_profile(allowed_options={"reasoningEffort": ["low"]}, roles={})
+    task = TaskSpec(category="coding")
+    for role in ("planner", "reviewer"):
+        result = preview(task, [item], quota(), role=role, catalog=catalog(limited))
+        assert not result.selected and result.rejected[0].admission.code == "options"
+        selected = preview(task, [item], quota(), role=role).selected.selection
+        check = check_admission(
+            task,
+            ModelRegistry(models=[item]),
+            selected,
+            quota(),
+            POLICY,
+            role=role,
+            catalog=catalog(limited),
+            now=NOW,
+        )
+        assert check.code == "options"
+        assert not preview(
+            task, [item], quota(), role=role, catalog=catalog(model())
+        ).selected
+        assert not preview(task, [model()], quota(), role=role).selected
+
+
+@pytest.mark.parametrize("role", ["planner", "reviewer"])
+@pytest.mark.parametrize(
+    "pct,risk,essential,code",
+    [
+        (25, "low", False, "eligible"),
+        (24, "low", False, "quota_reserve"),
+        (10, "high", False, "eligible"),
+        (10, "low", True, "eligible"),
+        (9, "high", False, "quota_essential_only"),
+        (1, "low", True, "eligible"),
+        (0, "high", True, "quota_exhausted"),
+    ],
+)
+def test_role_priority_never_overrides_admission(role, pct, risk, essential, code):
+    item = role_profile()
+    task = TaskSpec(category="design", risk=risk, essential=essential)
+    decision = preview(task, [item], quota(pct), role=role)
+    assert bool(decision.selected) == (code == "eligible")
+    selection = preview(task, [item], quota(), role=role).selected.selection
+    check = check_admission(
+        task,
+        ModelRegistry(models=[item]),
+        selection,
+        quota(pct),
+        POLICY,
+        role=role,
+        catalog=catalog(item),
+        now=NOW,
+    )
+    assert check.code == code
+
+
+@pytest.mark.parametrize("role", ["planner", "reviewer"])
+def test_quality_and_efficient_policy_uses_explicit_preferences(role):
+    strong = role_profile()
+    balanced = role_profile("b", efficiency="balanced", roles={role: {"priority": 60}})
+    cheap = role_profile(
+        "a",
+        efficiency="efficient",
+        preferred_tasks=["coding"],
+        roles={role: {"priority": 10}},
+    )
+    profiles = [cheap, balanced, strong]
+
+    def pick(pct, complexity="simple"):
+        task = TaskSpec(category="coding", complexity=complexity)
+        return preview(task, profiles, quota(pct), role=role).selected.selection.model
+
+    assert pick(50) == "z"
+    assert pick(49) == "b"
+    assert pick(25, "complex") == "z"
+    assert pick(24) == "b"
+    cheap.roles[role].priority = 100
+    assert pick(50) == "a"
+    for q, code in [
+        (quota(100, stale=True), "quota_stale"),
+        (quota(100, credits={"has_credits": True, "unlimited": False}), "billing"),
+    ]:
+        result = preview(TaskSpec(category="review"), profiles, q, role=role)
+        assert not result.selected and {i.admission.code for i in result.rejected} == {
+            code
+        }
+
+
+@pytest.mark.parametrize("role", ["worker", "correction", "planner", "reviewer"])
+def test_band_breaks_efficient_ties_without_comparing_percentages(role):
+    first = role_profile(efficiency="efficient")
+    other = go_model(
+        "second",
+        efficiency="efficient",
+        capabilities=first.capabilities,
+        roles={"planner": {"priority": 95}, "reviewer": {"priority": 80}},
+    )
+
+    def pick(pct):
+        q = snapshot(
+            codex=provider([pool("codex", pct)]),
+            opencode_go=provider([pool("opencode-go", 100)]),
+        )
+        return preview(
+            TaskSpec(category="coding"), [other, first], q, role=role
+        ).selected.provider
+
+    assert pick(49) == "opencode_go"
+    assert pick(50) == "codex"
+
+
+def test_bundled_roles_are_inert_until_confirmed_and_optional_for_legacy_profiles(
+    confirmed_registry,
+):
+    public = RoutingConfig.load()
+    assert all(not m.enabled and not m.billing_verified for m in public.models)
+    assert not preview(
+        TaskSpec(category="planning"), public.models, quota(), role="planner"
+    ).selected
+    legacy = model(capabilities=["reasoning"])
+    assert not legacy.roles
+    assert (
+        preview(
+            TaskSpec(category="planning"), [legacy], quota(), role="planner"
+        ).selected.selection.options
+        == legacy.default_options
+    )
+    active = RoutingConfig.load(confirmed_registry)
+    q = snapshot(
+        codex=provider([pool("codex", 100)]),
+        antigravity=provider([pool("gemini-models", 100)]),
+        opencode_go=provider([pool("opencode-go", 100)]),
+    )
+    for role, expected in [
+        ("planner", "gpt-6.3-astra"),
+        ("reviewer", "gpt-6.2-astra"),
+        ("worker", "gemini-4-hydrogen"),
+        ("correction", "gemini-4-hydrogen"),
+    ]:
+        choice = preview(
+            TaskSpec(category="coding", required_capabilities=["code"]),
+            active.models,
+            q,
+            role=role,
+            catalog=catalog(*active.models),
+        )
+        assert choice.selected.selection.model == expected

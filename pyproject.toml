@@ -1,11 +1,11 @@
 [project]
 name = "strategist"
-version = "0.1.0"
+version = "0.2.0"
 description = "Quota-aware local coding orchestration"
 readme = "README.md"
 license = "MIT"
 authors = [
-    { name = "C00LOO5", email = "68390401+C00LOO5@users.noreply.github.com" }
+    { name = "C00LOO5" }
 ]
 requires-python = ">=3.12"
 dependencies = [

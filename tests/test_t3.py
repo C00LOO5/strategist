@@ -37,6 +37,7 @@ def test_isolated_launch_grants_and_revocation(tmp_path, monkeypatch):
     t3_mcp.manage_launch_grant("opencode-go", revoke=False)
     assert authorize.call_args.args == (t3_mcp._FULL,)
     assert t3_mcp.launch_mode("opencode_go", go) == "full-access"
+    assert t3_mcp.launch_mode("opencode_go", go, allow_full=False) == "auto"
     for provider in ("codex", "antigravity"):
         selection = ProviderSelection(instanceId=provider, model="example")
         assert t3_mcp.launch_mode(provider, selection) == "auto"

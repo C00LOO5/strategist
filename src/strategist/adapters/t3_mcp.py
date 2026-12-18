@@ -400,13 +400,15 @@ def _go_model(selection: ProviderSelection) -> bool:
     )
 
 
-def launch_mode(provider: str, selection: ProviderSelection) -> str:
+def launch_mode(
+    provider: str, selection: ProviderSelection, allow_full: bool = True
+) -> str:
     if provider == "opencode_go":
         if not _go_model(selection):
             raise CatalogError(
                 "OpenCode Go requires the opencode instance and an exact Go model."
             )
-        if _launch_path("opencode-go").is_file():
+        if allow_full and _launch_path("opencode-go").is_file():
             return "full-access"
     elif provider not in ("codex", "antigravity"):
         raise CatalogError("Unsupported T3 launch provider.")
