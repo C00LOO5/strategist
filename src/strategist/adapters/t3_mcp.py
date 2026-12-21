@@ -311,7 +311,13 @@ def _authenticated(read: Callable[[str], dict], *, login: bool = False) -> dict:
         raise CatalogError("T3 MCP returned an invalid response or grant.") from None
 
 
-def read_capabilities(*, login: bool = False) -> dict:
+def read_capabilities(*, login: bool = False, search: str | None = None) -> dict:
+    if search is not None:
+        return _authenticated(
+            lambda token: _call_tool(
+                token, "orchestrator_capabilities", {"search": search}
+            )
+        )
     return _authenticated(_capabilities, login=login)
 
 

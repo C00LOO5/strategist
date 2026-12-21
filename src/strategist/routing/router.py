@@ -204,7 +204,19 @@ def _availability(
     if len(listed) != 1:
         return Admission(
             code="availability_unverified",
-            reason="The current catalog does not identify this model uniquely. Search by its exact ID.",
+            reason={
+                "omitted": (
+                    "T3 search budget exhausted. This omitted identity was not searched. "
+                    "Supply a fresh catalog containing the exact model."
+                    if not catalog.remaining_searches
+                    else "The abbreviated T3 listing omitted this identity. Refresh model discovery."
+                ),
+                "missing": "The exact model ID is missing from the T3 catalog.",
+                "ambiguous": "T3 returned ambiguous exact model evidence.",
+            }.get(
+                catalog.discovery_status(model.provider_instance_id, model.model),
+                "Exact T3 discovery evidence is unavailable. Retry discovery later.",
+            ),
         )
     support = {item.id: item.values for item in listed[0].options or []}
     for option in options:

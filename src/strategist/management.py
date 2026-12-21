@@ -474,6 +474,9 @@ def _model_view(
         "provider": provider,
         "instance": instance,
         "discovered": found is not None,
+        "catalog_status": catalog.discovery_status(instance, model)
+        if catalog and instance and catalog_is_current(catalog, config.policy, now)
+        else "unavailable",
         "configured": entry is not None,
         "enabled": enabled,
         "provider_enabled": provider_enabled,
@@ -500,7 +503,13 @@ def model_command(args) -> int:
     if action == "refresh":
         if args.catalog and args.login:
             raise ValueError("Choose either --login or --catalog FILE.")
-        refresh(args.project, args.catalog, args.agy_list, login=args.login)
+        refresh(
+            args.project,
+            args.catalog,
+            args.agy_list,
+            login=args.login,
+            config=RoutingConfig.load(active_registry(registry)),
+        )
     if action in ("enable", "disable", "configure"):
 
         def mutate(config: RoutingConfig) -> None:
@@ -751,6 +760,7 @@ def _launch_checks(config: RoutingConfig, providers: dict, project: str) -> dict
 
 
 def doctor(args) -> int:
+    args.project = str(Path(args.project).resolve())
     try:
         config = RoutingConfig.load(active_registry(getattr(args, "registry", None)))
     except (ValueError, OSError):
@@ -815,6 +825,23 @@ def doctor(args) -> int:
         "verified_existing",
         "sqlite_available_database_not_created",
     ) and any(check["verified"] for check in launch["grants"].values())
+    registration = "verified" if launch["project_verified"] else "unverified"
+    if t3_error:
+        action = t3_error.detail
+        if action.startswith("The target is not registered"):
+            registration = "unregistered"
+    elif not config:
+        action = "Check the routing registry."
+    elif not discovery.get("admission_catalog", {}).get("current"):
+        action = "Refresh the T3 catalog with strat models refresh."
+    elif not routing_ready:
+        action = "Inspect provider eligibility, billing and quota."
+    elif not launch["project_verified"]:
+        action = launch["reason"]
+    elif not trusted_ready:
+        action = "Check local storage and the launch grants for eligible routes."
+    else:
+        action = "Check the intended role and runtime before live dispatch."
     _print(
         {
             "python": sys.version.split()[0],
@@ -822,6 +849,8 @@ def doctor(args) -> int:
             "t3_connectivity": t3_error.kind if t3_error else "read_verified",
             "t3_error": t3_error.model_dump(mode="json") if t3_error else None,
             "t3_project": args.project,
+            "project_registration": registration,
+            "next_action": action,
             "codex_executable_found": codex_executable() is not None,
             "native_codex_authentication": codex_authentication(),
             "quota": {

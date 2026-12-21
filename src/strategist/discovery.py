@@ -11,11 +11,11 @@ from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from strategist.adapters._environment import subprocess_environment
 from strategist.adapters.codex import discover_codex
 from strategist.adapters.t3 import T3Adapter
-from strategist.adapters.t3_catalog import CatalogOption, T3Catalog
+from strategist.adapters.t3_catalog import CatalogOption, CatalogProvider, T3Catalog
 from strategist.adapters.t3_mcp import CatalogError, read_capabilities
 from strategist.configuration import atomic_text
 from strategist.paths import CONFIG_DIR, STATE_DIR
-from strategist.routing.registry import RoutingPolicy
+from strategist.routing.registry import RoutingConfig, RoutingPolicy
 from strategist.routing.router import catalog_is_current
 from strategist.schemas import AdapterError, RoutingProvider
 
@@ -64,25 +64,95 @@ def load_catalog(path: Path | None = None) -> T3Catalog | None:
     return T3Catalog.from_file(CACHED_CATALOG) if CACHED_CATALOG.is_file() else None
 
 
-def refresh_catalog(*, login: bool = False) -> T3Catalog:
+def _search(provider: CatalogProvider, slug: str) -> str:
+    try:
+        raw = read_capabilities(search=slug)
+        if (
+            not isinstance(raw, dict)
+            or "captured_at" in raw
+            or not isinstance(raw.get("providers"), list)
+        ):
+            return "unavailable"
+        matches = [
+            p
+            for p in map(CatalogProvider.model_validate, raw["providers"])
+            if p.provider_instance_id == provider.provider_instance_id
+        ]
+        if len(matches) != 1:
+            return "ambiguous" if matches else "unavailable"
+        found = matches[0]
+        if (
+            found.driver_kind != provider.driver_kind
+            or found.constraints
+            or not found.can_run_child_task
+        ):
+            return "unavailable"
+        exact = [m for m in found.models if m.id == slug]
+        if not exact:
+            return "unavailable" if found.omitted_models else "missing"
+        if len(exact) != 1:
+            return "ambiguous"
+        T3Catalog(providers=[found])
+        provider.models.append(exact[0])
+        return "resolved"
+    except (CatalogError, ValueError):
+        return "unavailable"
+
+
+def _complete(
+    catalog: T3Catalog, config: RoutingConfig | None, *, save=False
+) -> T3Catalog:
+    # One conservative timestamp and a finite search budget per capture.
+    remaining = catalog.remaining_searches
+    if config and catalog.source == "t3_mcp":
+        providers = {p.provider_instance_id: p for p in catalog.providers}
+        for entry in sorted(config.models, key=lambda m: not m.enabled):
+            if remaining <= 0 or not catalog_is_current(
+                catalog, config.policy, datetime.now(UTC)
+            ):
+                break
+            instance, slug = entry.provider_instance_id, entry.model
+            p = providers.get(instance)
+            if (
+                not p
+                or not p.can_run_child_task
+                or p.constraints
+                or group(p.driver_kind, slug) != entry.provider
+                or catalog.discovery_status(instance, slug) != "omitted"
+            ):
+                continue
+            catalog.searches.setdefault(instance, {})[slug] = _search(p, slug)
+            remaining -= 1
+            save = True
+    if save:
+        try:
+            atomic_text(
+                CACHED_CATALOG, catalog.model_dump_json(by_alias=True, indent=2)
+            )
+        except OSError as exc:
+            raise CatalogError("Could not save the T3 catalog.") from exc
+    return catalog
+
+
+def refresh_catalog(
+    *, login: bool = False, config: RoutingConfig | None = None
+) -> T3Catalog:
     response = read_capabilities(login=login)
     captured_at = datetime.now(UTC)
     try:
         catalog = T3Catalog.model_validate(response)
-        if "captured_at" in catalog.model_fields_set:
+        if "captured_at" in catalog.model_fields_set or catalog.searches:
             raise ValueError("Unexpected timestamp on a live response")
     except ValueError as exc:
         raise CatalogError("T3 returned an invalid capability catalog.") from exc
     catalog.captured_at = captured_at
     catalog.source = "t3_mcp"
-    try:
-        atomic_text(CACHED_CATALOG, catalog.model_dump_json(by_alias=True, indent=2))
-    except OSError as exc:
-        raise CatalogError("Could not save the T3 catalog.") from exc
-    return catalog
+    return _complete(catalog, config, save=True)
 
 
-def admission_catalog(policy: RoutingPolicy, path: Path | None = None) -> T3Catalog:
+def admission_catalog(
+    policy: RoutingPolicy, path: Path | None = None, config: RoutingConfig | None = None
+) -> T3Catalog:
     try:
         catalog = load_catalog(path)
     except (OSError, ValueError):
@@ -90,7 +160,7 @@ def admission_catalog(policy: RoutingPolicy, path: Path | None = None) -> T3Cata
             raise CatalogError("The supplied T3 catalog could not be read.") from None
         catalog = None
     if catalog and catalog_is_current(catalog, policy, datetime.now(UTC)):
-        return catalog
+        return catalog if path is not None else _complete(catalog, config)
     if path is not None:
         # A supplied file may age out during a multi-stage workflow.
         try:
@@ -102,8 +172,8 @@ def admission_catalog(policy: RoutingPolicy, path: Path | None = None) -> T3Cata
             and cached.source == "t3_mcp"
             and catalog_is_current(cached, policy, datetime.now(UTC))
         ):
-            return cached
-    return refresh_catalog()
+            return _complete(cached, config)
+    return refresh_catalog(config=config)
 
 
 def catalog_source(catalog: T3Catalog, path: Path | None) -> str:
@@ -198,6 +268,7 @@ def refresh(
     agy_path: Path | None,
     *,
     login: bool = False,
+    config: RoutingConfig | None = None,
 ) -> Inventory:
     result = Inventory()
     if catalog_path is not None:
@@ -206,7 +277,7 @@ def refresh(
         atomic_text(CACHED_CATALOG, captured.model_dump_json(by_alias=True, indent=2))
     else:
         try:
-            refresh_catalog(login=login)
+            refresh_catalog(login=login, config=config)
         except CatalogError as exc:
             result.notes.append(f"T3 capability refresh failed. {exc}")
     previous = inventory()[2]

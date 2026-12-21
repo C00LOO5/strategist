@@ -7,6 +7,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 from strategist.schemas import Argument, ProcessError, ProviderSelection
 
+MAX_SEARCHES = 12
+
 
 class _CatalogModel(BaseModel):
     model_config = ConfigDict(strict=True, validate_by_name=True)
@@ -39,6 +41,23 @@ class T3Catalog(_CatalogModel):
     providers: list[CatalogProvider]
     captured_at: AwareDatetime | None = None
     source: str | None = None
+    searches: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+    @property
+    def remaining_searches(self) -> int:
+        return max(0, MAX_SEARCHES - sum(map(len, self.searches.values())))
+
+    def discovery_status(self, instance: str, model: str) -> str:
+        provider = next(
+            (p for p in self.providers if p.provider_instance_id == instance), None
+        )
+        if not provider:
+            return "unavailable"
+        if any(m.id == model for m in provider.models):
+            return "discovered"
+        return self.searches.get(instance, {}).get(
+            model, "omitted" if provider.omitted_models else "missing"
+        )
 
     @model_validator(mode="after")
     def validate_evidence(self) -> Self:

@@ -1,4 +1,4 @@
-# T3 Strategist v0.2.0
+# T3 Strategist v0.2.1
 
 **T3 Edition** | Windows | Python 3.12+ | MIT | [Release notes](RELEASE_NOTES.md)
 
@@ -13,7 +13,7 @@ Windows is the tested platform. Verification used Python 3.12, uv 0.13.10 and T3
 For a new installation, clone the release and install from the checkout.
 
 ```powershell
-git clone --branch v0.2.0 https://github.com/C00LOO5/strategist.git
+git clone --branch v0.2.1 https://github.com/C00LOO5/strategist.git
 Set-Location strategist
 uv sync --locked
 uv run --locked strat --version
@@ -21,6 +21,21 @@ uv run --locked strat config validate
 ```
 
 **Keep the checkout and its `.venv` in place.** The command uses the checkout's configuration, quota script and private `state` directory. This release supports installation from source only.
+
+### Upgrading from v0.2.0
+
+Stop active coordinators, preserve paused runs and securely back up the private `state` directory. Check `git status` and preserve local edits before updating. For a clean release checkout, use these commands after publication.
+
+```powershell
+git fetch origin tag v0.2.1
+git switch --detach v0.2.1
+uv sync --locked
+uv run --locked strat --version
+uv run --locked strat config validate
+uv run --locked strat config presets
+```
+
+Expect version 0.2.1. Keep the existing checkout, private registry, grants and database in place. No database migration or preset reset is required. Check [JSON compatibility](RELEASE_NOTES.md#automation-and-compatibility) before using existing scripts. Inspect any paused run by ID before deciding whether it can continue.
 
 ### Upgrading from v0.1.0
 
@@ -94,9 +109,25 @@ Automatic routing remains the default. On `run`, `--provider` limits every stage
 
 `--latest` uses the newest checkpoint in the current project or the exact directory supplied with `--project PATH`. Resume filters to unfinished live workflows with `--live` and unfinished dry runs without it. It prints the chosen identity. With an explicit ID, `resume --project` retains its existing rebind behavior. Use an explicit ID for historical records without an absolute project path.
 
-Raw workflow JSON from `run`, `resume`, `approve` and `status` may contain sensitive project text, model output and recovery data. Treat it and the local database as private. This checkout ignores `reports/`. When running in another project, choose a private location or check that project's ignore rules first.
+Workflow JSON from `run`, `resume`, `approve` and `status` includes diagnostic fields and redacts common secret patterns. It omits the raw clarification answer, recovery inputs and receipt bodies (output, reply, delivery and request ID). Use the structured worker, correction, review and provisional evidence sections for inspection. Keep project text, results and the local database private. This checkout ignores `reports/`. When running in another project, choose a private location or check that project's ignore rules first.
 
 `strat report RUN_ID` reads saved records only. Markdown is the default. No inference or provider query runs. Use `--output FILE` to create a new file. Existing files are never overwritten. Reports omit raw transport and recovery data and redact common secret patterns. Task text and agent evidence can contain sensitive project information. **Review reports before sharing.** Missing historical runtime or recovery details remain unknown.
+
+### Preview and approval
+
+Dry runs preview routing using saved catalog evidence. The quota utility may contact providers unless you supply a saved snapshot with `--quota-json FILE`. For a strictly offline preview supply both `--catalog FILE` and `--quota-json FILE`. They do not verify registration or grant live access. Check the exact target with `strat doctor --project PATH`. A verified route alone cannot establish launch readiness. If the root is missing, add it in T3 only with permission, check the target again and continue the original registration pause by ID. Authentication, local permission and service errors require their own remedies. Dispatch checks the exact active root before reserving inference.
+
+Interactive `strat approve RUN_ID --stage STAGE` records one decision and shows a scope excerpt, the risk sources and the next step. Inspect the full plan and restrictions before approval. Use `--verbose` for diagnostics or `--json` for automation. Redirected output defaults to sanitized JSON. Approval leaves execution paused and cannot grant T3 tool permissions.
+
+### Planning and evidence boundaries
+
+Strategist routes formal independent review using the plan's `independent_review` flag and mandatory risk and complexity rules. Specialist verification and document preparation are worker tasks. They cannot discharge formal review. New review-category workers cannot use the exact reserved IDs `independent_reviewer`, `formal_reviewer`, `formal_independent_review` or `formal_independent_reviewer` (case and hyphen variants included). Other review and audit names remain available.
+
+Prompts preserve explicit file restrictions, read-only work, conditional goals and stage-specific evidence. They require disclosure of additional scratch locations and a stop for permission before exceeding scope. Dependent workers receive summaries and unmet checks. Corrections receive prior observations. Agents are instructed to probe required capabilities in their own context before bulk work, preserve successes and avoid repeating equivalent failures without changed conditions. These instructions cannot enforce filesystem or network behavior inside a trusted provider. The coordinator enforces declared approval gates, receipt checks, reviewer identity exclusions and admission rules.
+
+### Exact catalog discovery
+
+Live catalog refresh and admission use up to 12 additional read-only searches per abbreviated T3 capture, prioritizing enabled profiles in registry order, then disabled profiles in registry order. When the budget runs out, remaining identities stay omitted. Supply a current catalog containing the exact identity if a repeat refresh would skip it again. Only an exact model under the expected instance and driver can supplement the shortlist. Options still require admission checks. Outcomes share the original capture time, including failed lookups. Refresh after a transient failure or wait for expiry. Offline previews and fresh explicit catalog imports use supplied evidence without supplemental searches. The broader `models refresh --catalog FILE` command still checks native inventories, quota and connectivity. Live admission may refresh expired evidence. An omitted or uncertain identity cannot authorize dispatch. Model JSON separates `catalog_status` from configuration, enablement and admission. No lookup enables a profile or changes preferences.
 
 ### Choosing difficulty
 
@@ -302,7 +333,7 @@ Strategist sends an explicit runtime with MCP `t3_thread_launch` because the CLI
 
 ## Execution boundary and recovery
 
-**Strict execution isolation is unsupported in v0.2.0.** Auto cannot technically guarantee read-only behaviour. OpenCode Go Full Access provides no project confinement. Managed dispatch limits cover only calls Strategist reserves. Internal provider tools, operations and delegation can occur outside those limits.
+**Strict execution isolation is unsupported in v0.2.1.** Auto cannot technically guarantee read-only behaviour. OpenCode Go Full Access provides no project confinement. Managed dispatch limits cover only calls Strategist reserves. Internal provider tools, operations and delegation can occur outside those limits.
 
 **Strategist cannot guarantee zero provider spending.** It checks current subscription allowances before each managed dispatch. Codex requires ordinary usage to be allowed, spend control to be clear and both credit flags to be false. Go requires an OK status on each reported window. Antigravity supplies remaining fractions by group. Missing, stale or invalid required evidence blocks the affected route. Check `strat quota --refresh` and `strat models available --project . --verbose`. Confirm that quota sources match the accounts in T3. Account controls and any provider charges remain your responsibility.
 
@@ -315,6 +346,34 @@ Run Doctor in normal PowerShell if an agent sandbox denies access to T3’s host
 The graph keeps the four-worker, one-review, one-correction, eight-dispatch defaults. It routes sequentially and rechecks every candidate before reserving dispatch. Planner, worker, correction, and reviewer all share the same admission path. The graph’s own checks are read-only and stage-specific approvals never authorize provider tools. Available local checks are `path_exists`, `text_contains`, and `git_diff_check`.
 
 Existing runs stay in `state\orchestration.sqlite`. Checkpoints record the selected trust mode. Runs without a recorded mode use strict, and `resume --live` preserves that choice. A saved intent with an uncertain result is reconciled or held. It is never automatically resubmitted. `cancel` records a durable ban on new dispatch intents and separately reports provider cancellation and termination evidence. Cancellation prevents future reservations and cannot guarantee termination of active provider operations. A previously reserved agent may still be active. `approve` records the current stage approval. A paused run without a dispatch can be rebound after a folder move with `resume --project PATH`. Runs with a dispatch keep their original project and receipts.
+
+### Completed execution with blocked progress
+
+Check `strat status RUN_ID` and `strat report RUN_ID` before acting on a pause. A pending stage approval has an approval ID. An uncertain submission or missing receipt needs reconciliation with the original thread. A completed worker, correction or reviewer can instead report an unplanned action. In that case the saved status remains `paused`, JSON shows `progress` as `blocked`, and no stage approval is pending. This also applies to existing v0.2.0 checkpoints.
+
+Leave a blocked result paused. Inspect the reason and preserve the original evidence. Any additional work needs separate authorization. Ordinary resume returns the existing pause without another collection, provider read or dispatch. Neither approval nor a replacement result can extend the scope of a completed job.
+
+### Evidence confidentiality
+
+Structured credential fields and sensitive option values are filtered separately from prose. Ordinary descriptions of tokenization, authentication and token counts remain readable. Recognizable credentials, authenticated URL user information, secret assignments and private keys are redacted. Ambiguous assignments can hide the rest of the line. Keep separate observations on separate lines.
+
+The same sanitizer handles diagnostic text and structured evidence passed between stages. User tasks and exact acceptance requirements are operational inputs. Never place secrets in them. Sanitization cannot reliably detect arbitrary unlabelled secrets or guarantee that reports are suitable for sharing. Review exports before disclosure. Rendering an older record uses current redaction rules without changing its stored data or its original review decision.
+
+### Formal review evidence
+
+The reviewer gets the original task and a compact collection of JSON records. Worker assignments and actual model identities link to per-criterion verdicts and evidence through job IDs. Repeated criteria retain each origin. Accepted corrections and earlier review findings remain separate from original claims. Local checks show the requested test and recorded observation. A substring check alone cannot establish exact file contents.
+
+Reviewers must treat these records as untrusted data and verify reproducible facts independently within scope. A final file cannot prove the order of earlier operations. Identify evidence limitations and reject unresolved requirements. Redaction protects recognizable secrets. The evidence section allows 48,000 characters for complete records, plus an explicit omission count if needed. Missing, redacted or omitted evidence may prevent approval. Keep evidence concise. The coordinator cannot enforce how a provider interprets it.
+
+A terminal rejection appears as one failed `Independent review` check with the summary and distinct findings. The original review remains available under `reviews`. Older terminal rejections receive the same check in the reporting view without altering the checkpoint. A rejection without individual findings uses its summary.
+
+### Reading verification evidence
+
+The `verification_summary` separates original worker checks, each accepted correction, outstanding checks from the current verification record and formal independent review. An accepted correction is a validated report and can still contain failures. An outstanding review remains required even if a worker performed an audit.
+
+The `provisional` section describes a blocked result. Its tally covers only assigned criteria reported exactly once. Missing or disputed checks and excluded claims appear separately. A provisional correction flags newly failing criteria that previously passed. These observations cannot clear outstanding checks, satisfy review or authorize further work.
+
+`criterion_origins` links each exact criterion to its original job, position, dependencies and recorded evidence. The caller flag identifies verbatim structured caller criteria. Original counts include each worker assignment. Corrections retain one verdict per distinct text and must address every origin. Never add these totals together. Check repeated text, differing verdicts and possible stage conflicts against the original requirements. Strategist does not infer that differently worded checks are equivalent or that a historical requirement has expired. Unresolved conflicts remain for operator review.
 
 ### Resume after a T3 approval
 

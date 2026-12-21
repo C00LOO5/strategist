@@ -458,9 +458,14 @@ class T3Adapter:
                     kind="missing_executable", detail="The T3 executable is missing."
                 )
             ) from None
-        except OSError:
+        except OSError as exc:
             raise AdapterError(
-                ProcessError(kind="spawn_failed", detail="Could not start the T3 CLI.")
+                ProcessError(
+                    kind="spawn_failed",
+                    detail="Local permission denied starting the T3 CLI."
+                    if isinstance(exc, PermissionError)
+                    else "Could not start the T3 CLI.",
+                )
             ) from None
 
     def _read[T](self, arguments: list[str], adapter: TypeAdapter[T]) -> T:
@@ -493,13 +498,17 @@ class T3Adapter:
                     else "T3 could not initialize its secrets directory."
                 )
             elif b"No T3 Code project matches" in result.stderr:
-                detail = "The target is not registered in the running T3 Code instance."
+                detail = "The target is not registered in the running T3 Code instance. Add the exact target root in T3 and check strat doctor --project PATH."
+            elif re.search(
+                rb"EPERM|EACCES|access is denied", result.stderr, re.IGNORECASE
+            ):
+                detail = "T3 was denied access locally. Check host file permissions from normal PowerShell."
             elif re.search(rb"ECONNREFUSED|ETIMEDOUT", result.stderr):
-                detail = "The T3 CLI could not reach the running T3 Code instance."
+                detail = "The T3 CLI could not reach the running T3 Code instance. Check that the local T3 service is running."
             elif re.search(
                 rb"\b401 Unauthorized\b|\b403 Forbidden\b", result.stderr, re.IGNORECASE
             ):
-                detail = "The running T3 Code instance rejected the CLI connection."
+                detail = "The running T3 Code instance rejected the CLI connection. Check CLI authentication."
             raise AdapterError(
                 ProcessError(
                     kind="nonzero_exit",

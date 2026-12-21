@@ -148,6 +148,39 @@ def _output_type(job: Job) -> type[ExecutionPlan | WorkerResult | ReviewResult]:
     return WorkerResult
 
 
+def review_failure(review: ReviewResult) -> VerificationResult:
+    return VerificationResult(
+        check="Independent review",
+        source="reviewer",
+        passed=False,
+        detail="\n".join(dict.fromkeys([review.summary, *review.findings])),
+    )
+
+
+def blocked_result(state: WorkflowState) -> WorkerResult | ReviewResult | None:
+    """Derive a completed scope stop from the receipt, including v0.2.0 pauses."""
+    job = state.job
+    if (
+        state.status != "paused"
+        or state.phase not in ("collect", "reconcile")
+        or state.approval_id is not None
+        or not job
+        or job.kind == "planner"
+    ):
+        return None
+    record = state.dispatches.get(job.key)
+    result = record.result if record else None
+    if not result or result.state != "completed" or result.error:
+        return None
+    try:
+        output = _output_type(job).model_validate(result.output)
+    except ValidationError:
+        return None
+    if isinstance(output, (WorkerResult, ReviewResult)) and output.approval_reason:
+        return output
+    return None
+
+
 class _Nodes:
     def __init__(
         self, directory: Path, services: WorkflowServices, journal: DispatchJournal
@@ -474,6 +507,13 @@ class _Nodes:
             try:
                 self.services.t3.list_threads(state.request.project)
                 project_id = t3_mcp.project_id(state.request.project)
+            except CatalogError as exc:
+                state.phase = "route"
+                _pause(
+                    state,
+                    f"T3 project verification failed. {exc} Check strat doctor --project PATH for the target.",
+                )
+                return
             except AdapterError as exc:
                 state.phase = "route"
                 _pause(state, exc.error.detail)
@@ -644,23 +684,16 @@ class _Nodes:
             elif output.approval_reason:
                 _pause(
                     state,
-                    f"{job.key} reported an unplanned action requiring approval. {output.approval_reason}",
+                    f"{job.key} completed but reported an unplanned action. {output.approval_reason}",
                 )
                 return
             elif isinstance(output, ReviewResult):
                 state.reviews.append(output)
                 if not output.passed:
+                    state.verification.append(review_failure(output))
                     if len(state.reviews) >= state.request.limits.reviews:
                         _fail(state, "Independent review reported unresolved findings.")
                         return
-                    state.verification.append(
-                        VerificationResult(
-                            check="Independent review",
-                            source="reviewer",
-                            passed=False,
-                            detail="\n".join([output.summary, *output.findings]),
-                        )
-                    )
             else:
                 if job.kind == "correction":
                     state.corrections.append(output)

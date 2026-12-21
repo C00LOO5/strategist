@@ -262,6 +262,7 @@ def _parser() -> argparse.ArgumentParser:
         "approve", help="Record the pending stage approval without dispatching."
     )
     approve.add_argument("run_id")
+    _display(approve)
     approve.add_argument("--stage", help="Require this exact stage ID.")
     cancel = commands.add_parser(
         "cancel",
@@ -283,7 +284,7 @@ def _machine(args) -> bool:
 
 def _show_run(state: WorkflowState, args) -> int:
     if _machine(args):
-        print(state.model_dump_json(indent=2, ensure_ascii=True))
+        print(output.machine(state))
     else:
         print(output.summary(state, verbose=args.verbose, quiet=args.quiet))
     return {"paused": 3, "failed": 1, "cancelled": 3}.get(state.status, 0)
@@ -394,18 +395,20 @@ def _workflow_commands(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 [
-                    state.model_dump(
-                        mode="json",
-                        include={
-                            "run_id",
-                            "status",
-                            "phase",
-                            "dry_run",
-                            "difficulty",
-                            "trust_mode",
-                            "summary",
-                            "reason",
-                        },
+                    output.sanitize(
+                        state.model_dump(
+                            mode="json",
+                            include={
+                                "run_id",
+                                "status",
+                                "phase",
+                                "dry_run",
+                                "difficulty",
+                                "trust_mode",
+                                "summary",
+                                "reason",
+                            },
+                        )
                     )
                     for state in history
                 ],
@@ -440,7 +443,8 @@ def _workflow_commands(args: argparse.Namespace) -> int:
     def catalog() -> T3Catalog | None:
         path = getattr(args, "catalog", None)
         if getattr(args, "live", False):
-            return admission_catalog(registry().policy, path)
+            config = registry()
+            return admission_catalog(config.policy, path, config)
         return load_catalog(path)
 
     recorded = (
@@ -490,11 +494,13 @@ def _workflow_commands(args: argparse.Namespace) -> int:
         stage = args.stage or recorded.approval_id
         if stage is None:
             raise ValueError("The run has no pending stage approval.")
-        print(
-            runner.approve(args.run_id, stage).model_dump_json(
-                indent=2, ensure_ascii=True
-            )
-        )
+        approved = runner.approve(args.run_id, stage)
+        if _machine(args):
+            print(output.machine(approved))
+        else:
+            print(output.approval_summary(approved, stage, recorded.reason))
+            if args.verbose:
+                print(output.summary(approved, verbose=True))
         return 0
 
     if args.latest:
@@ -634,6 +640,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 decision = preview(quota)
         decision.difficulty = difficulty
+        decision.warnings.append(
+            "Routing preview only. Project registration and live launch grants were not checked."
+        )
         if not registry.presets and not worker:
             decision.warnings.append(
                 "This registry has no presets. Using ordinary role priorities."
@@ -671,5 +680,5 @@ def main(argv: list[str] | None = None) -> int:
         message = f"{type(exc).__name__}. Check file paths, access and storage."
     except (t3_mcp.CatalogError, ValueError) as exc:
         message = str(exc)
-    print(f"strat: {message}", file=sys.stderr)
+    print(f"strat: {output.sanitize(message)}", file=sys.stderr)
     return 2

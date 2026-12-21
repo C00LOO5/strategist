@@ -15,7 +15,7 @@ from strategist.graph.models import (
     WorkflowState,
 )
 from strategist.graph.storage import DispatchJournal, run_lock
-from strategist.graph.workflow import WorkflowServices, build_graph
+from strategist.graph.workflow import WorkflowServices, blocked_result, build_graph
 from strategist.paths import STATE_DIR
 from strategist.routing.registry import Overrides
 
@@ -177,6 +177,16 @@ class WorkflowRunner:
                     "The supplied approval does not match the pending workflow stage."
                 )
             if state.approval_id is not None and approve is None:
+                return state
+            if blocked_result(state):
+                if (
+                    project is not None
+                    or recovery_thread_id is not None
+                    or recovery_output is not None
+                ):
+                    raise ValueError(
+                        "A completed blocked result cannot be replaced by reconciliation or a project change."
+                    )
                 return state
             if project is not None:
                 if state.dispatches:
