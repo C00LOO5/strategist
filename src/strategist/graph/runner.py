@@ -248,6 +248,18 @@ class WorkflowRunner:
             return self._invoke(saver, state)
 
 
+from strategist.schemas import AgentResponse
+
+
+def run_responses(
+    run_id: str, database: Path = DEFAULT_DATABASE
+) -> dict[str, AgentResponse]:
+    _config(run_id)
+    if not database.is_file():
+        return {}
+    return DispatchJournal(database).responses(run_id)
+
+
 def run_status(run_id: str, database: Path = DEFAULT_DATABASE) -> WorkflowState:
     if not database.is_file():
         raise ValueError(f"Workflow {run_id} was not found.")

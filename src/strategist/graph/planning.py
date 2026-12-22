@@ -467,8 +467,13 @@ def job_prompt(state: WorkflowState, job: Job, registry: RoutingConfig) -> str:
         "Preserve successes. Report access limits separately from invalid data, remaining work and permitted alternatives in the summary. "
         "Use approval_reason for required new permissions, not routine access failures. "
         "Return the requested structured output and identify evidence accurately. "
-        "Prefer the directly exposed t3_submit_output tool or its provider-namespaced "
-        "equivalent (e.g. mcp__t3_code__t3_submit_output) over generic MCP wrappers."
+        "Submit the required structured result using the actual T3-provided structured submission tool "
+        "exposed in this session (such as t3_submit_output or a provider-namespaced equivalent). "
+        "Use its exact registered name and supported invocation mechanism. "
+        "Do not guess nonexistent tool names or discovery tools, and do not invoke unrelated tools "
+        "or servers merely because their names resemble the submission tool. "
+        "If no structured submission tool is available in this session, report that honestly and "
+        "still provide the complete human-readable final answer."
     )
     prompt = [controls, "Original task:\n" + request.task]
     if state.answer:

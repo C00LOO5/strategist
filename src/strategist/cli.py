@@ -24,6 +24,7 @@ from strategist.graph.runner import (
     WorkflowRunner,
     cancel_run,
     list_runs,
+    run_responses,
     run_status,
 )
 from strategist.graph.workflow import WorkflowServices
@@ -282,11 +283,36 @@ def _machine(args) -> bool:
     return args.json or (not sys.stdout.isatty() and not (args.verbose or args.quiet))
 
 
-def _show_run(state: WorkflowState, args) -> int:
+def _print_text(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(
+            text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        )
+
+
+def _show_run(
+    state: WorkflowState,
+    args,
+    *,
+    responses=None,
+    include_responses: bool = True,
+) -> int:
     if _machine(args):
-        print(output.machine(state))
+        print(output.machine(state, responses=responses))
     else:
-        print(output.summary(state, verbose=args.verbose, quiet=args.quiet))
+        _print_text(
+            output.summary(
+                state,
+                verbose=args.verbose,
+                quiet=args.quiet,
+                responses=responses,
+                include_responses=include_responses,
+                color=output.supports_color(sys.stdout),
+            )
+        )
     return {"paused": 3, "failed": 1, "cancelled": 3}.get(state.status, 0)
 
 
@@ -364,15 +390,24 @@ def _workflow_commands(args: argparse.Namespace) -> int:
     elif args.command in ("status", "report") and args.project:
         raise ValueError("--project requires --latest for status and report.")
     if args.command == "report":
-        text = output.report(run_status(args.run_id, DEFAULT_DATABASE), args.format)
+        text = output.report(
+            run_status(args.run_id, DEFAULT_DATABASE),
+            args.format,
+            responses=run_responses(args.run_id, DEFAULT_DATABASE),
+        )
         if args.output:
             with args.output.open("x", encoding="utf-8") as file:
                 print(text, file=file)
         else:
-            print(text)
+            _print_text(text)
         return 0
     if args.command == "status":
-        _show_run(run_status(args.run_id, DEFAULT_DATABASE), args)
+        _show_run(
+            run_status(args.run_id, DEFAULT_DATABASE),
+            args,
+            responses=run_responses(args.run_id, DEFAULT_DATABASE),
+            include_responses=False,
+        )
         return 0
     if args.command == "runs":
         if args.limit is not None and args.limit < 1:
@@ -453,9 +488,11 @@ def _workflow_commands(args: argparse.Namespace) -> int:
     request = _request(args) if recorded is None else recorded.request
     adapter = CodexAdapter() if request.backend == "codex" else T3Adapter()
 
+    timeline = output.StageProgress(sys.stderr, verbose=args.verbose, recorded=recorded)
+
     def progress(message: str) -> None:
         if args.command != "approve" and not args.quiet and not _machine(args):
-            print(message, file=sys.stderr, flush=True)
+            timeline(message)
 
     runner = WorkflowRunner(
         WorkflowServices(registry, quotas, catalog, adapter, progress=progress),
@@ -469,8 +506,8 @@ def _workflow_commands(args: argparse.Namespace) -> int:
         wait = seconds(args.wait) if args.wait is not None else None
         if wait is not None and wait > 86400:
             raise ValueError("--wait must be between 0 and 86400 seconds.")
-        return _show_run(
-            runner.start(
+        with timeline:
+            result_state = runner.start(
                 request,
                 overrides=overrides,
                 wait=wait,
@@ -478,8 +515,11 @@ def _workflow_commands(args: argparse.Namespace) -> int:
                 unattended=args.unattended,
                 plan=plan,
                 trust_mode="strict" if args.strict else "trusted",
-            ),
+            )
+        return _show_run(
+            result_state,
             args,
+            responses=run_responses(result_state.run_id, DEFAULT_DATABASE),
         )
     if args.command == "approve":
         assert recorded is not None
@@ -510,8 +550,8 @@ def _workflow_commands(args: argparse.Namespace) -> int:
     recovery = (
         json.loads(args.result.read_text(encoding="utf-8-sig")) if args.result else None
     )
-    return _show_run(
-        runner.resume(
+    with timeline:
+        result_state = runner.resume(
             args.run_id,
             live=args.live,
             approve=args.approve,
@@ -519,8 +559,11 @@ def _workflow_commands(args: argparse.Namespace) -> int:
             recovery_thread_id=args.thread_id,
             recovery_output=recovery,
             project=args.project,
-        ),
+        )
+    return _show_run(
+        result_state,
         args,
+        responses=run_responses(result_state.run_id, DEFAULT_DATABASE),
     )
 
 

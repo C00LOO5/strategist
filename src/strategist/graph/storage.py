@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from strategist.graph.models import DispatchRecord
+from strategist.schemas import AgentResponse
 
 
 @contextmanager
@@ -67,6 +68,14 @@ class DispatchJournal:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS workflow_cancellations (run_id TEXT PRIMARY KEY)"
             )
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS workflow_responses (
+                    run_id TEXT NOT NULL,
+                    job_key TEXT NOT NULL,
+                    response TEXT NOT NULL,
+                    PRIMARY KEY (run_id, job_key)
+                )
+            """)
 
     def cancelled(self, run_id: str) -> bool:
         with self._connection() as connection:
@@ -114,3 +123,58 @@ class DispatchJournal:
             )
         if cursor.rowcount != 1:
             raise RuntimeError("The dispatch receipt has no corresponding intent.")
+
+    def _has_responses_table(self, connection: sqlite3.Connection) -> bool:
+        return (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workflow_responses'"
+            ).fetchone()
+            is not None
+        )
+
+    def response(self, run_id: str, key: str) -> AgentResponse | None:
+        with self._connection() as connection:
+            if not self._has_responses_table(connection):
+                return None
+            row = connection.execute(
+                "SELECT response FROM workflow_responses WHERE run_id = ? AND job_key = ?",
+                (run_id, key),
+            ).fetchone()
+        return AgentResponse.model_validate_json(row[0]) if row is not None else None
+
+    def responses(self, run_id: str) -> dict[str, AgentResponse]:
+        with self._connection() as connection:
+            if not self._has_responses_table(connection):
+                return {}
+            rows = connection.execute(
+                "SELECT job_key, response FROM workflow_responses WHERE run_id = ? ORDER BY rowid",
+                (run_id,),
+            ).fetchall()
+        return {key: AgentResponse.model_validate_json(data) for key, data in rows}
+
+    def save_response(self, run_id: str, key: str, response: AgentResponse) -> bool:
+        """Persist an authentic response idempotently without downgrading saved text."""
+        self.setup()
+        payload = response.model_dump_json()
+        with self._connection() as connection:
+            existing = connection.execute(
+                "SELECT response FROM workflow_responses WHERE run_id = ? AND job_key = ?",
+                (run_id, key),
+            ).fetchone()
+            if existing is not None:
+                prior = AgentResponse.model_validate_json(existing[0])
+                if prior.status == "available" or (
+                    prior.status == "truncated"
+                    and response.status not in ("available",)
+                ):
+                    return False
+                connection.execute(
+                    "UPDATE workflow_responses SET response = ? WHERE run_id = ? AND job_key = ?",
+                    (payload, run_id, key),
+                )
+                return True
+            connection.execute(
+                "INSERT INTO workflow_responses (run_id, job_key, response) VALUES (?, ?, ?)",
+                (run_id, key, payload),
+            )
+            return True

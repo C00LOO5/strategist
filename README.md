@@ -9,9 +9,9 @@ The project is for developers who already use T3 Code and want to inspect a rout
 I built Strategist because I was using several AI coding subscriptions and spending too much time deciding which model to use, checking remaining quotas, and coordinating work between providers. I wanted to describe a task from my terminal and let the software handle those decisions while keeping control over important actions and logical decisions.
 I am planning for a Native Strategist release that won't use T3 code, but it will take time as I need to find time for working on it.
 
-**v0.2.1 · T3 Edition · Windows · Python 3.12+ · MIT**
+**v0.2.2 · T3 Edition · Windows · Python 3.12+ · MIT**
 
-[Install](#install) · [Quick start](#quick-start) · [Usage examples](#usage-examples) · [Architecture](#architecture) · [Execution limits](#execution-limits) · [Recovery](#recovery) · [Upgrading](#upgrading-from-v020) · [Release notes](RELEASE_NOTES.md)
+[Install](#install) · [Quick start](#quick-start) · [Usage examples](#usage-examples) · [Architecture](#architecture) · [Execution limits](#execution-limits) · [Recovery](#recovery) · [Upgrading](#upgrading-from-v021) · [Release notes](RELEASE_NOTES.md)
 
 ## Install
 
@@ -24,7 +24,7 @@ I am planning for a Native Strategist release that won't use T3 code, but it wil
 ### Install from source
 
 ```powershell
-git clone --branch v0.2.1 https://github.com/C00LOO5/strategist.git
+git clone --branch v0.2.2 https://github.com/C00LOO5/strategist.git
 Set-Location strategist
 uv sync --locked
 uv run --locked strat --version
@@ -142,7 +142,21 @@ strat report --latest --format json
 
 `--latest` selects a checkpoint for the current project (or the exact path given with `--project`). For recovery, use the run ID from the status output. Reports read saved records without contacting providers, and `--output` creates a new file without overwriting an existing one.
 
-Use `--json` explicitly in scripts. Redirected and piped workflow output defaults to JSON, and progress goes to stderr. Workflow commands exit with `3` for a pause, `1` for a failure, and `2` for invalid input. See the [v0.2.1 JSON compatibility notes](RELEASE_NOTES.md#automation-and-compatibility) before updating automation that reads raw receipt or recovery fields.
+### Reading the results
+
+`strat run` and `strat resume` show which models ran, their reasoning effort when available, and which stages used Full Access. The worker count covers implementation work. Total dispatches also include planning, corrections, and review. Rich renders the original answers, followed by separate checks for worker claims, local verification, and independent review.
+
+* Use `--quiet` for answers and essential notices. Use `--verbose` to see the planner's response and routing details.
+* Use `strat status RUN_ID` to check response availability without printing the answers. For wide tables or long diffs, save a Markdown report with `strat report RUN_ID --output report.md`.
+* On supported interactive terminals, a spinner shows the active stage and elapsed time for this invocation. Fresh workflows may stay indeterminate. When you resume a saved multi-stage plan, the bar counts completed stages. The total can change as work is scheduled. It doesn't estimate inference progress or time remaining. Quiet, JSON, and redirected output disable animation.
+
+Strategist uses the read-only `t3_thread_read` interface to retrieve the final assistant message for the exact thread and run. It stores the response separately from the structured receipt in the local `workflow_responses` table. If the original is missing, look for the labeled structured summary. Deleting a T3 thread makes unsaved historical responses unrecoverable. Saved responses remain available offline.
+
+Providers can fail to submit a valid structured result even when an answer appears in T3. An **UNVERIFIED** answer cannot replace a validated result or authorize workflow progression. A failed response lookup does not invalidate a valid result or cause another inference.
+
+Treat the database and exports as private. Redaction can miss sensitive content. Markdown and JSON reports can include original answers, project details, and source identifiers. Review them before sharing.
+
+Use `--json` explicitly in scripts. Redirected and piped workflow output defaults to JSON, and progress goes to stderr. Workflow JSON continues to omit raw `dispatches.*.result.{output,reply,delivery,request_id}` and adds non-text `response_availability` metadata. Workflow commands exit with `3` for a pause, `1` for a failure, and `2` for invalid input. See the [JSON compatibility notes](RELEASE_NOTES.md#automation-and-compatibility) before updating automation that reads raw receipt or recovery fields.
 
 ## Architecture
 
@@ -166,7 +180,7 @@ Catalog evidence defaults to a five-minute maximum age, and an omitted or ambigu
 ## Execution limits
 
 > [!IMPORTANT]
-> Strict isolation is unavailable in v0.2.1. `--live --strict` pauses before inference. Trusted Auto execution cannot guarantee read-only behavior, and Full access allows filesystem and shell operations outside the project.
+> Strict isolation is unavailable in v0.2.2. `--live --strict` pauses before inference. Trusted Auto execution cannot guarantee read-only behavior, and Full access allows filesystem and shell operations outside the project.
 
 Strategist enforces admission, stage approvals, and dispatch limits on calls it manages, and instructs agents to stay in scope and avoid delegation, model substitution, spending, commits, and pushes. However, provider tools and internal operations can act outside those limits, and quota checks cannot guarantee zero spending. Match quota sources to the accounts in T3 and review provider spending controls before authorizing live work.
 
@@ -205,20 +219,20 @@ Live observation waits eight hours per dispatched run by default (or 15 minutes 
 
 Read original checks, accepted corrections, outstanding checks, and independent review as separate records—provisional evidence from a blocked stage cannot clear failures. For scripts, read the structured `reviews` record for the original verdict rather than counting a failed `Independent review` check twice.
 
-## Upgrading from v0.2.0
+## Upgrading from v0.2.1
 
 Stop active coordinators, preserve paused runs, and securely back up the private `state` directory. Check `git status` and preserve local edits before updating:
 
 ```powershell
-git fetch origin tag v0.2.1
-git switch --detach v0.2.1
+git fetch origin tag v0.2.2
+git switch --detach v0.2.2
 uv sync --locked
 uv run --locked strat --version
 uv run --locked strat config validate
 uv run --locked strat config presets
 ```
 
-Reuse the checkout and its private registry, grants, and database—v0.2.0 checkpoints need no database migration or preset reset. Inspect paused runs by ID before continuing.
+Reuse the checkout and its private registry, grants, and database—existing checkpoints remain readable without a manual migration or preset reset. Inspect paused runs by ID before continuing.
 
 If upgrading from v0.1.0, finish active runs first and follow the same backup and validation steps. To opt in to all six bundled presets after verifying the referenced model profiles exist, run `strat config presets reset --all` (separate from `strat config reset --all`, which resets resource settings).
 

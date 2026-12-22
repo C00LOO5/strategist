@@ -65,6 +65,8 @@ def sanitize(value, field=None):
     if isinstance(value, list):
         return [sanitize(item, field) for item in value]
     if isinstance(value, str):
+        # Control sequences can split a credential label before redaction.
+        value = terminal_safe(value)
         value = re.sub(
             r"(?is)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\Z)",
             "[redacted]",
@@ -79,3 +81,20 @@ def sanitize(value, field=None):
         )
         return _CREDENTIAL.sub("[redacted]", value)
     return value
+
+
+_ANSI_ESCAPE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|"
+    r"\x1b\[[0-?]*[ -/]*[@-~]|"
+    r"\x1b[@-Z\\-_]"
+)
+_UNSAFE_CONTROL = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def terminal_safe(text: str) -> str:
+    """Strip escape, control and bidi characters while keeping Markdown and Unicode."""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _ANSI_ESCAPE.sub("", cleaned)
+    return _UNSAFE_CONTROL.sub("", cleaned)

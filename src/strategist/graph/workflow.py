@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TypedDict
@@ -42,10 +43,12 @@ from strategist.graph.planning import (
 )
 from strategist.graph.storage import DispatchJournal
 from strategist.graph.verification import verify_local
+from strategist.redaction import sanitize
 from strategist.routing.registry import OverrideError, Overrides, RoutingConfig
 from strategist.routing.router import check_admission, route
 from strategist.schemas import (
     AdapterError,
+    AgentResponse,
     ExecutionResult,
     QuotaSnapshot,
     TaskSpec,
@@ -181,6 +184,33 @@ def blocked_result(state: WorkflowState) -> WorkerResult | ReviewResult | None:
     return None
 
 
+def _progress_stage(key: str) -> str:
+    if key == "planner":
+        return "Planner"
+    if key.startswith("planner:"):
+        return "Planner (follow-up)"
+    if key == "worker:direct":
+        return "Worker"
+    if key.startswith("worker:"):
+        return f"Worker ({key.split(':', 1)[1]})"
+    if key.startswith("correction:"):
+        return f"Correction {key.split(':', 1)[1]}"
+    if key == "reviewer":
+        return "Reviewer"
+    if key.startswith("reviewer:"):
+        return f"Reviewer {key.split(':', 1)[1]}"
+    return key
+
+
+def _progress_effort(options) -> str | None:
+    by_id = {opt.id: opt.value for opt in options}
+    for name in ("thought_level", "reasoningEffort", "variant", "effort"):
+        value = by_id.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 class _Nodes:
     def __init__(
         self, directory: Path, services: WorkflowServices, journal: DispatchJournal
@@ -191,11 +221,16 @@ class _Nodes:
         self.progress = services.progress
 
     def assess(self, state: WorkflowState) -> None:
-        self.progress(f"Workflow {state.run_id} · {state.request.project}")
+        project_name = Path(state.request.project).name or state.request.project
         if state.difficulty is not None:
-            self.progress(
-                f"Difficulty {state.difficulty} | {state.preset.name if state.preset else 'ordinary role priorities'}"
+            level_name = (
+                state.preset.name if state.preset else "ordinary role priorities"
             )
+            self.progress(
+                f"Strategist · {project_name} · Difficulty {state.difficulty} {level_name}"
+            )
+        else:
+            self.progress(f"Strategist · {project_name}")
         if state.request.mode == "delegated" and state.request.limits.workers < 2:
             _fail(state, "Delegated mode requires a worker limit of at least two.")
             return
@@ -398,7 +433,7 @@ class _Nodes:
             return
         if not state.dry_run and not self._guard(state, job):
             return
-        self.progress(f"{job.key} · Checking quota and availability")
+        self.progress(f"{_progress_stage(job.key)} · Checking quota and availability")
         registry = self._registry(state, job)
         quota, catalog = self._quota(), self._catalog()
         if job.kind == "planner" and (state.overrides.model or state.overrides.effort):
@@ -440,8 +475,10 @@ class _Nodes:
         state.routes[job.key] = decision
         if decision.selected:
             selected = decision.selected
+            effort = _progress_effort(selected.selection.options)
+            suffix = f" ({effort})" if effort else ""
             self.progress(
-                f"{job.key} · Selected {selected.provider} / {selected.selection.model}"
+                f"{_progress_stage(job.key)} · Selected {selected.provider} / {selected.selection.model}{suffix}"
             )
         elif job.kind == "reviewer":
             reasons = dict.fromkeys(item.admission.reason for item in decision.rejected)
@@ -607,10 +644,34 @@ class _Nodes:
                         else "collect"
                     )
                     return
+                effort = _progress_effort(candidate.selection.options)
+                runtime = record.runtime_mode or "unspecified"
+                detail = f"{effort}, {runtime}" if effort else runtime
                 self.progress(
-                    f"{job.key} · Dispatching {candidate.selection.model} · runtime {record.runtime_mode or 'unspecified'}"
+                    f"{_progress_stage(job.key)} · Dispatching {candidate.selection.model} ({detail})"
                 )
                 result = self.services.t3.start(request)
+                if (
+                    result.state == "completed"
+                    and isinstance(result.reply, str)
+                    and result.reply.strip()
+                ):
+                    cleaned = sanitize(result.reply)
+                    self.journal.save_response(
+                        state.run_id,
+                        job.key,
+                        AgentResponse(
+                            status="available",
+                            thread_id=result.thread.thread_id
+                            if result.thread
+                            else None,
+                            run_id=result.thread.run_id if result.thread else None,
+                            text=cleaned,
+                            char_count=len(cleaned),
+                            message_count=1,
+                            captured_at=datetime.now(UTC).isoformat(),
+                        ),
+                    )
                 record.result = result.model_copy(update={"reply": None})
                 self.journal.save_receipt(state.run_id, job.key, record)
                 state.dispatches[job.key] = record
@@ -646,6 +707,40 @@ class _Nodes:
                 )
         return output
 
+    def _capture_response(
+        self, state: WorkflowState, job: Job, thread_id: str, run_id: str
+    ) -> None:
+        """Persist the final completed assistant message without failing the run."""
+        if state.request.backend != "t3":
+            return
+        reader = getattr(self.services.t3, "read_run_assistant_message", None)
+        if reader is None:
+            return
+        prior = self.journal.response(state.run_id, job.key)
+        if prior is not None and prior.status == "available":
+            return
+        try:
+            response = reader(thread_id, run_id)
+            if response.status == "missing":
+                time.sleep(0.5)
+                response = reader(thread_id, run_id)
+        except (
+            AdapterError,
+            CatalogError,
+            OSError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ):
+            response = AgentResponse(
+                status="error",
+                thread_id=thread_id,
+                run_id=run_id,
+                captured_at=datetime.now(UTC).isoformat(),
+                reason="Could not retrieve the original T3 response.",
+            )
+        self.journal.save_response(state.run_id, job.key, response)
+
     def collect(self, state: WorkflowState) -> None:
         job = state.job
         assert job is not None
@@ -673,6 +768,15 @@ class _Nodes:
             reason = result.error.detail if result.error else result.state
             _fail(state, f"Execution failed for {job.key}. {reason}")
             return
+        if (
+            state.request.backend == "t3"
+            and result.thread
+            and result.thread.run_id
+            and self.journal.response(state.run_id, job.key) is None
+        ):
+            self._capture_response(
+                state, job, result.thread.thread_id, result.thread.run_id
+            )
 
         try:
             output = self._validate_output(state, job, result.output)
@@ -708,7 +812,7 @@ class _Nodes:
             )
             _fail(state, f"Invalid structured output for {job.key}. {detail}")
             return
-        self.progress(f"{job.key} · Completed and validated")
+        self.progress(f"{_progress_stage(job.key)} · Completed")
         state.job = None
         state.phase = "route"
 
@@ -778,7 +882,7 @@ class _Nodes:
             and record.result.state in ("submitted", "needs_input")
             and state.recovery_output is None
         )
-        self.progress(f"{job.key} · Checking original T3 thread {thread_id}")
+        self.progress(f"{_progress_stage(job.key)} · Checking run status")
         waiting = False
         deadline = time.monotonic() + state.approval_wait_seconds
         while True:
@@ -821,7 +925,9 @@ class _Nodes:
                 )
                 return
             if observe and thread.needs_human and not waiting:
-                self.progress(f"{job.key} · Waiting for your response in T3")
+                self.progress(
+                    f"{_progress_stage(job.key)} · Waiting for your response in T3"
+                )
             waiting = thread.needs_human
             remaining = deadline - time.monotonic() if observe else None
             if observe and state.approval_wait_seconds and remaining < 0:
@@ -862,16 +968,21 @@ class _Nodes:
                             "Supply the original structured job result to resume.",
                         )
                         return
-                    self.progress(f"{job.key} · Recovering original structured result")
+                    self.progress(f"{_progress_stage(job.key)} · Retrieving result")
                     raw = self.services.t3.read_run_output(thread_id, run_id)
                 self._validate_output(state, job, raw)
             except AdapterError as exc:
+                if exc.error.kind in ("timeout", "missing_output"):
+                    self._capture_response(
+                        state, job, identity.thread_id, identity.run_id
+                    )
                 reason = f"T3 result recovery failed. {exc.error.detail}"
                 if exc.error.kind == "missing_output":
                     reason += " Supply the original structured job result with --result FILE or resume to check again."
                 _pause(state, reason)
                 return
             except ValueError:
+                self._capture_response(state, job, identity.thread_id, identity.run_id)
                 _pause(
                     state,
                     "The recovery output does not match the job schema or task requirements.",
@@ -903,3 +1014,5 @@ class _Nodes:
                 )
             return
         self.journal.save_receipt(state.run_id, job.key, record)
+        if record.result and record.result.state == "completed" and identity.run_id:
+            self._capture_response(state, job, identity.thread_id, identity.run_id)

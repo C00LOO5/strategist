@@ -506,3 +506,28 @@ def read_run_output(thread_id: str, run_id: str) -> dict:
         "timeoutMs": 3000,
     }
     return _authenticated(lambda token: _call_tool(token, "t3_thread_wait", arguments))
+
+
+def read_thread_messages(
+    thread_id: str,
+    *,
+    before_position: int | None = None,
+    item_id: str | None = None,
+    text_offset: int | None = None,
+    limit: int = 20,
+    max_chars_per_item: int = 20000,
+) -> dict:
+    """Read thread messages with the existing read-only orchestration:read grant."""
+    arguments: dict = {
+        "threadId": thread_id,
+        "view": "messages",
+        "limit": limit,
+        "maxCharsPerItem": max_chars_per_item,
+    }
+    if before_position is not None:
+        arguments["beforePosition"] = before_position
+    if item_id is not None:
+        arguments["itemId"] = item_id
+    if text_offset is not None:
+        arguments["textOffset"] = text_offset
+    return _authenticated(lambda token: _call_tool(token, "t3_thread_read", arguments))

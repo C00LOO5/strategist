@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -13,9 +14,11 @@ from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 from strategist.adapters import t3_mcp
 from strategist.adapters._environment import subprocess_environment
 from strategist.adapters.t3_catalog import ThreadDiscovery, ThreadObservation
+from strategist.redaction import sanitize
 from strategist.schemas import (
     AdapterError,
     AgentExecutionRequest,
+    AgentResponse,
     Delivery,
     ExecutionResult,
     NonEmpty,
@@ -356,6 +359,287 @@ class T3Adapter:
                 )
             )
         return data["output"]
+
+    def read_run_assistant_message(
+        self,
+        thread_id: str,
+        run_id: str,
+        *,
+        max_chars: int = 200_000,
+        max_pages: int = 10,
+        max_chunks: int = 16,
+        max_chars_per_item: int = 20_000,
+    ) -> AgentResponse:
+        """Retrieve the final completed assistant message for exactly one run."""
+
+        def _now() -> str:
+            return datetime.now(UTC).isoformat()
+
+        def _result(status, reason=None, **extra) -> AgentResponse:
+            return AgentResponse(
+                status=status,
+                thread_id=thread_id,
+                run_id=run_id,
+                captured_at=_now(),
+                reason=reason,
+                **extra,
+            )
+
+        def _valid_int(value: object) -> bool:
+            return type(value) is int and value >= 0
+
+        try:
+            collected: dict[str, tuple[int, dict]] = {}
+            before_position: int | None = None
+            seen_before: set[int] = set()
+            prev_before: int | None = None
+            found_any = False
+
+            for page_index in range(max_pages):
+                data = t3_mcp.read_thread_messages(
+                    thread_id,
+                    before_position=before_position,
+                    limit=20,
+                    max_chars_per_item=min(max_chars_per_item, max_chars),
+                )
+                thread = data.get("thread")
+                items = data.get("items")
+                if (
+                    not isinstance(thread, dict)
+                    or thread.get("threadId") != thread_id
+                    or not isinstance(items, list)
+                ):
+                    return _result(
+                        "error",
+                        "T3 did not confirm the original thread identity when reading messages.",
+                    )
+                if page_index == 0:
+                    active = thread.get("activeRunId")
+                    latest = thread.get("latestRunId")
+                    if active == run_id or (
+                        latest == run_id and thread.get("status") != "completed"
+                    ):
+                        return _result(
+                            "incomplete",
+                            "The original T3 run is not yet confirmed completed.",
+                        )
+                    recent = data.get("recentRuns")
+                    if isinstance(recent, list):
+                        for entry in recent:
+                            if (
+                                isinstance(entry, dict)
+                                and entry.get("runId") == run_id
+                                and entry.get("status") != "completed"
+                            ):
+                                return _result(
+                                    "incomplete",
+                                    "The original T3 run has not completed.",
+                                )
+
+                page_has_match = False
+                for idx, item in enumerate(items):
+                    if not isinstance(item, dict):
+                        continue
+                    if (
+                        item.get("type") == "assistant_message"
+                        and item.get("runId") == run_id
+                        and item.get("status") == "completed"
+                        and isinstance(item.get("text"), str)
+                    ):
+                        item_id = item.get("itemId")
+                        position = item.get("position")
+                        key = (
+                            item_id
+                            if isinstance(item_id, str) and item_id
+                            else f"pos:{page_index}:{idx}"
+                        )
+                        order = position if _valid_int(position) else idx
+                        collected.setdefault(key, (order, item))
+                        page_has_match = True
+                        found_any = True
+
+                if found_any and not page_has_match:
+                    break
+                if not data.get("hasMore"):
+                    break
+                earlier = data.get("earlierPosition")
+                if not _valid_int(earlier) or earlier in seen_before:
+                    return _result(
+                        "incomplete",
+                        "T3 returned malformed or repeating message pagination.",
+                    )
+                if prev_before is not None and earlier >= prev_before:
+                    return _result(
+                        "incomplete",
+                        "T3 pagination did not move backward cleanly.",
+                    )
+                seen_before.add(earlier)
+                prev_before = earlier
+                before_position = earlier
+            else:
+                if not found_any:
+                    return _result(
+                        "incomplete",
+                        f"Reached the {max_pages}-page retrieval limit before finding this run's response.",
+                    )
+
+            ordered = sorted(collected.items(), key=lambda pair: (pair[1][0], pair[0]))
+            nonempty = [
+                (key, item)
+                for key, (_, item) in ordered
+                if item.get("text", "").strip()
+            ]
+            if not nonempty:
+                return _result(
+                    "missing",
+                    "No completed assistant message was found for this run.",
+                )
+
+            item_key, target = nonempty[-1]
+            item_id = (
+                target.get("itemId")
+                if isinstance(target.get("itemId"), str) and target.get("itemId")
+                else None
+            )
+            raw_text = target["text"]
+            parts = [raw_text]
+            total_len = len(raw_text)
+            truncated = bool(target.get("textTruncated"))
+            next_offset = target.get("nextTextOffset")
+            chunk_reason = None
+
+            if total_len > max_chars:
+                parts = [raw_text[:max_chars]]
+                total_len = max_chars
+                truncated = True
+                chunk_reason = (
+                    f"Response exceeded the {max_chars}-character retrieval bound."
+                )
+            elif truncated:
+                if not item_id:
+                    return _result(
+                        "incomplete",
+                        "T3 truncated the assistant message without an item ID for reassembly.",
+                        text=sanitize("".join(parts)),
+                        char_count=total_len,
+                        truncated=True,
+                        message_count=len(nonempty),
+                    )
+                prev_offset = 0
+                for _ in range(max_chunks):
+                    if not truncated:
+                        break
+                    if not _valid_int(next_offset) or next_offset <= prev_offset:
+                        return _result(
+                            "incomplete",
+                            "T3 returned a malformed or repeating text offset.",
+                            item_id=item_id,
+                            text=sanitize("".join(parts)),
+                            char_count=total_len,
+                            truncated=True,
+                            message_count=len(nonempty),
+                        )
+                    remaining = max_chars - total_len
+                    if remaining <= 0:
+                        chunk_reason = f"Response exceeded the {max_chars}-character retrieval bound."
+                        break
+                    chunk_data = t3_mcp.read_thread_messages(
+                        thread_id,
+                        item_id=item_id,
+                        text_offset=next_offset,
+                        max_chars_per_item=min(max_chars_per_item, remaining),
+                    )
+                    chunk_thread = chunk_data.get("thread")
+                    chunk_items = chunk_data.get("items")
+                    if (
+                        not isinstance(chunk_thread, dict)
+                        or chunk_thread.get("threadId") != thread_id
+                        or not isinstance(chunk_items, list)
+                    ):
+                        return _result(
+                            "incomplete",
+                            "T3 did not confirm thread identity while reading message chunks.",
+                            item_id=item_id,
+                            text=sanitize("".join(parts)),
+                            char_count=total_len,
+                            truncated=True,
+                            message_count=len(nonempty),
+                        )
+                    match = next(
+                        (
+                            c
+                            for c in chunk_items
+                            if isinstance(c, dict)
+                            and c.get("itemId") == item_id
+                            and c.get("runId") == run_id
+                            and c.get("type") == "assistant_message"
+                            and c.get("status") == "completed"
+                            and isinstance(c.get("text"), str)
+                        ),
+                        None,
+                    )
+                    if match is None:
+                        return _result(
+                            "incomplete",
+                            "T3 did not return the requested continuation chunk for this run.",
+                            item_id=item_id,
+                            text=sanitize("".join(parts)),
+                            char_count=total_len,
+                            truncated=True,
+                            message_count=len(nonempty),
+                        )
+                    chunk_text = match["text"]
+                    if not chunk_text:
+                        return _result(
+                            "incomplete",
+                            "T3 returned an empty continuation chunk before completion.",
+                            item_id=item_id,
+                            text=sanitize("".join(parts)),
+                            char_count=total_len,
+                            truncated=True,
+                            message_count=len(nonempty),
+                        )
+                    if total_len + len(chunk_text) > max_chars:
+                        parts.append(chunk_text[: max_chars - total_len])
+                        total_len = max_chars
+                        truncated = True
+                        chunk_reason = f"Response exceeded the {max_chars}-character retrieval bound."
+                        break
+                    parts.append(chunk_text)
+                    total_len += len(chunk_text)
+                    prev_offset = next_offset
+                    truncated = bool(match.get("textTruncated"))
+                    next_offset = match.get("nextTextOffset")
+                else:
+                    if truncated:
+                        chunk_reason = (
+                            f"Response exceeded the {max_chunks}-chunk retrieval bound."
+                        )
+
+            cleaned = sanitize("".join(parts))
+            return _result(
+                "truncated" if truncated else "available",
+                chunk_reason if truncated else None,
+                item_id=item_id
+                or (item_key if not item_key.startswith("pos:") else None),
+                text=cleaned,
+                char_count=len(cleaned),
+                truncated=truncated,
+                message_count=len(nonempty),
+            )
+        except t3_mcp.ThreadNotFound:
+            return _result("unavailable", "T3 thread unavailable or deleted.")
+        except t3_mcp.AuthorizationError:
+            return _result(
+                "unavailable",
+                "T3 read-only access was denied. Check strat models refresh --login.",
+            )
+        except t3_mcp.ReadTimeout:
+            return _result("unavailable", "Timed out reading the original T3 response.")
+        except t3_mcp.CatalogError as exc:
+            return _result("error", str(exc))
+        except (TypeError, KeyError, ValueError, AttributeError):
+            return _result("error", "T3 returned an invalid message response.")
 
     def configuration(self, thread_id: str) -> ProviderSelection:
         """Read the selected model and its options through read-only 'configure'."""

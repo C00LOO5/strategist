@@ -202,6 +202,33 @@ class ExecutionResult(BaseModel):
     error: ProcessError | None = None
 
 
+ResponseStatus = Literal[
+    "available",
+    "missing",
+    "unavailable",
+    "incomplete",
+    "truncated",
+    "error",
+]
+
+
+class AgentResponse(BaseModel):
+    """Authentic user-facing final assistant message stored separately from output."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    status: ResponseStatus
+    thread_id: str | None = None
+    run_id: str | None = None
+    item_id: str | None = None
+    text: str | None = None
+    char_count: int = Field(default=0, ge=0)
+    truncated: bool = False
+    message_count: int = Field(default=0, ge=0)
+    captured_at: str | None = None
+    reason: str | None = None
+
+
 QuotaProvider = Literal["opencode_go", "codex", "antigravity"]
 QuotaStatus = Literal["unknown", "available", "restricted", "exhausted"]
 Percent = Annotated[float, Field(ge=0, le=100)]
