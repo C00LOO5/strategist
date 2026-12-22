@@ -4,6 +4,11 @@ T3 Strategist is a local CLI for running coding workflows through T3 Code. It ch
 
 The project is for developers who already use T3 Code and want to inspect a routing decision before spending quota, or understand where a run stopped before deciding how to continue. Strategist keeps that history in a local SQLite database.
 
+## Motivation
+
+I built Strategist because I was using several AI coding subscriptions and spending too much time deciding which model to use, checking remaining quotas, and coordinating work between providers. I wanted to describe a task from my terminal and let the software handle those decisions while keeping control over important actions and logical decisions.
+I am planning for a Native Strategist release that won't use T3 code, but it will take time as I need to find time for working on it.
+
 **v0.2.1 · T3 Edition · Windows · Python 3.12+ · MIT**
 
 [Install](#install) · [Quick start](#quick-start) · [Usage examples](#usage-examples) · [Architecture](#architecture) · [Execution limits](#execution-limits) · [Recovery](#recovery) · [Upgrading](#upgrading-from-v020) · [Release notes](RELEASE_NOTES.md)
@@ -33,10 +38,6 @@ Keep the checkout and its `.venv` in place. Strategist uses the checkout's confi
 Check for an existing command with `Get-Command strat -All -ErrorAction SilentlyContinue`. If the name is free or already belongs to the Strategist launcher, run `uv run --locked strat install` from the checkout. Open a new PowerShell session and verify with `strat --version`.
 
 The examples below use the launcher from the target project. Without it, run `uv run --locked strat` from the checkout and pass the target path with `--project PATH` where supported. To remove the launcher and its user PATH entry, run `uv run --locked strat uninstall`. The checkout, local state, and T3 grants are managed separately.
-
-## Motivation
-
-I built Strategist because I was using several AI coding subscriptions and spending too much time deciding which model to use, checking remaining quotas, and coordinating work between providers. I wanted to describe a task from my terminal and let the software handle those decisions while keeping control over important actions and logical decisions.
 
 ## Quick start
 
